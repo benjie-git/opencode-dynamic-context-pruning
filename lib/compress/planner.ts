@@ -2,7 +2,7 @@ import type { PlannerConfig, PluginConfig } from "../config"
 import { formatBlockRef, formatMessageRef, parseBoundaryId, type IdFormat } from "../message-ids"
 import { isIgnoredUserMessage, isProtectedUserMessage } from "../messages/query"
 import type { CompressionBlock, SessionState, WithParts } from "../state"
-import { extractToolContent } from "../token-utils"
+import { countTokens, extractToolContent } from "../token-utils"
 import type {
     CompressMessageEntry,
     CompressRangeEntry,
@@ -346,6 +346,7 @@ Your job:
 5. Each range must start and end on a message or compressed-block ID shown below, and ranges must not overlap.
 6. Do not select a message marked PROTECTED. Messages marked ALREADY COMPRESSED may only be included as part of a broader range.
 7. Compressed block sections are shown as \`### ${blockExample} | compressed block\`. If a selected range includes one, include that block's placeholder exactly once in the summary, for example \`${blockPlaceholderExample}\`. Do not invent block placeholders.
+8. Each summary must be substantially shorter than the conversation text it replaces. Automatic compression is rejected if the new summary is not smaller than the newly removed context; a 10-25% summary is usually appropriate.
 
 Return ONLY a JSON object with this shape (no prose, no markdown fences):
 {
@@ -362,6 +363,29 @@ Return ONLY a JSON object with this shape (no prose, no markdown fences):
 If nothing is safe to compress, return {"ranges": []}.
 
 CONVERSATION TO ANALYZE:
+${transcript}
+`
+}
+
+function consolidationPrompt(
+    state: SessionState,
+    transcript: string,
+    totalSummaryTokens: number,
+): string {
+    const target = Math.max(1200, Math.floor(totalSummaryTokens * 0.3))
+    const blockExample = formatBlockRef(1, state.idFormat)
+    return `You are consolidating already-compressed sections of a long conversation for DCP (Dynamic Context Pruning). These sections cover all older messages, but their combined summaries are too large.
+
+Write ONE replacement summary that preserves the essential technical content: user intent, constraints, decisions, file paths, signatures, test results, unresolved problems, and concrete code or commands that remain relevant. Remove repetition, dead ends, and low-value narration.
+
+Rules:
+1. The replacement summary replaces every block below at once. Do not include block placeholders such as \`${blockExample}\`, references to the old summaries, or the \`[Compressed conversation section]\` wrapper.
+2. Keep the result substantially shorter than the combined input. Aim for about ${target} tokens and never approach the current ${totalSummaryTokens} tokens.
+3. Preserve information needed to continue the active work; do not invent facts.
+4. Return only JSON with this shape (no prose, no markdown fences):
+{"summary": "Complete consolidated summary"}
+
+SUMMARIES TO CONSOLIDATE:
 ${transcript}
 `
 }
@@ -524,6 +548,17 @@ export function parsePlannerRanges(text: string): PlannerRangeSelection[] {
     return selections
 }
 
+export function parsePlannerSummary(text: string): string | undefined {
+    const parsed = extractJson(text) as any
+    const summary =
+        (typeof parsed?.summary === "string" && parsed.summary) ||
+        (typeof parsed?.consolidatedSummary === "string" && parsed.consolidatedSummary) ||
+        (Array.isArray(parsed?.ranges) && typeof parsed.ranges[0]?.summary === "string"
+            ? parsed.ranges[0].summary
+            : undefined)
+    return typeof summary === "string" && summary.trim() ? summary.trim() : undefined
+}
+
 export function parsePlannerMessages(text: string): PlannerMessageSelection[] {
     const parsed = extractJson(text) as any
     const source = Array.isArray(parsed)
@@ -567,6 +602,24 @@ function latestUserMessageIndex(messages: WithParts[]): number {
     return -1
 }
 
+/**
+ * Raw messages that are already represented by an active compression block.
+ * Automatic planning must not select these again: doing so replaces a small
+ * summary with another summary while removing no new context, which can grow
+ * the context instead of shrinking it.
+ */
+export function activelyCompressedMessageIds(state: SessionState): Set<string> {
+    const ids = new Set<string>()
+    for (const block of state.prune.messages.blocksById.values()) {
+        if (!block.active) continue
+        ids.add(block.anchorMessageId)
+        for (const messageId of block.effectiveMessageIds) {
+            ids.add(messageId)
+        }
+    }
+    return ids
+}
+
 export function autoCandidates(ctx: ToolContext, searchContext: SearchContext): WithParts[] {
     const lastUserIndex = latestUserMessageIndex(searchContext.rawMessages)
     const end = lastUserIndex === -1 ? searchContext.rawMessages.length - 1 : lastUserIndex - 1
@@ -574,6 +627,7 @@ export function autoCandidates(ctx: ToolContext, searchContext: SearchContext): 
         return []
     }
 
+    const activelyCompressed = activelyCompressedMessageIds(ctx.state)
     const candidates: WithParts[] = []
     for (const message of searchContext.rawMessages.slice(0, end + 1)) {
         if (isIgnoredUserMessage(message)) {
@@ -582,11 +636,9 @@ export function autoCandidates(ctx: ToolContext, searchContext: SearchContext): 
         if (!ctx.state.messageIds.byRawId.has(message.info.id)) {
             continue
         }
-        if (
-            ctx.config.compress.mode === "message" &&
-            (ctx.state.prune.messages.byMessageId.get(message.info.id)?.activeBlockIds.length ??
-                0) > 0
-        ) {
+        // Range mode has the same problem as message mode: selecting a message
+        // that is already inside an active block cannot remove any new context.
+        if (activelyCompressed.has(message.info.id)) {
             continue
         }
         candidates.push(message)
@@ -635,6 +687,9 @@ function filterAutoRangeSelections(
     searchContext: SearchContext,
 ): CompressRangeEntry[] {
     const boundaries = candidateBoundaries(ctx, candidates, searchContext)
+    const activeIndices = [...activelyCompressedMessageIds(ctx.state)]
+        .map((messageId) => searchContext.rawIndexById.get(messageId))
+        .filter((index): index is number => index !== undefined)
     const filtered: CompressRangeEntry[] = []
     for (const selection of selections) {
         const start = parseBoundaryId(selection.startId, ctx.state.idFormat)
@@ -647,6 +702,23 @@ function filterAutoRangeSelections(
         ) {
             continue
         }
+
+        const startIndex = searchContext.rawIndexById.get(start.ref)
+        const endIndex = searchContext.rawIndexById.get(end.ref)
+        if (
+            startIndex !== undefined &&
+            endIndex !== undefined &&
+            activeIndices.some(
+                (index) =>
+                    index > Math.min(startIndex, endIndex) &&
+                    index < Math.max(startIndex, endIndex),
+            )
+        ) {
+            // Selecting across an active block would re-summarize content that is
+            // already compressed. Candidates on either side are separate runs.
+            continue
+        }
+
         filtered.push({
             startId: start.ref,
             endId: end.ref,
@@ -679,6 +751,73 @@ function filterAutoMessageSelections(
     return filtered
 }
 
+async function planAutoConsolidationCompression(
+    ctx: ToolContext,
+    sessionID: string,
+    searchContext: SearchContext,
+): Promise<CompressRangeEntry[]> {
+    const blocks = [...ctx.state.prune.messages.blocksById.values()]
+        .filter((block) => block.active)
+        .sort((left, right) => left.createdAt - right.createdAt || left.blockId - right.blockId)
+    const totalSummaryTokens = blocks.reduce(
+        (total, block) => total + (block.summaryTokens || countTokens(block.summary)),
+        0,
+    )
+    if (blocks.length === 0 || totalSummaryTokens < 2000) {
+        throw new Error("No eligible older messages were found to compress")
+    }
+
+    const lastUserIndex = latestUserMessageIndex(searchContext.rawMessages)
+    const boundary = lastUserIndex === -1 ? searchContext.rawMessages.length : lastUserIndex
+    let startIndex = Number.POSITIVE_INFINITY
+    let endIndex = -1
+    for (const block of blocks) {
+        for (const messageId of block.effectiveMessageIds) {
+            const index = searchContext.rawIndexById.get(messageId)
+            if (index === undefined) {
+                continue
+            }
+            // Never fold the current user request into consolidated history.
+            if (index >= boundary) {
+                throw new Error("Active compression overlaps the latest user request")
+            }
+            startIndex = Math.min(startIndex, index)
+            endIndex = Math.max(endIndex, index)
+        }
+    }
+    if (!Number.isFinite(startIndex) || endIndex < 0) {
+        throw new Error("Could not identify the consolidated compression range")
+    }
+
+    const startRawId = searchContext.rawMessages[startIndex]?.info.id
+    const endRawId = searchContext.rawMessages[endIndex]?.info.id
+    const startId = startRawId && ctx.state.messageIds.byRawId.get(startRawId)
+    const endId = endRawId && ctx.state.messageIds.byRawId.get(endRawId)
+    if (!startId || !endId) {
+        throw new Error("Could not map the consolidated compression range to message references")
+    }
+
+    const transcript = blocks.map((block) => renderCompressedBlock(block, ctx.state)).join("\n\n")
+    const response = await runPlanner(
+        ctx,
+        sessionID,
+        consolidationPrompt(ctx.state, transcript, totalSummaryTokens),
+    )
+    const summary = parsePlannerSummary(response)
+    if (!summary) {
+        throw new Error("Consolidation planner returned no summary")
+    }
+
+    return [
+        {
+            startId,
+            endId,
+            summary,
+            replaceSummaries: true,
+        },
+    ]
+}
+
 export async function planAutoRangeCompression(
     ctx: ToolContext,
     sessionID: string,
@@ -688,7 +827,7 @@ export async function planAutoRangeCompression(
 ): Promise<CompressRangeEntry[]> {
     const candidates = autoCandidates(ctx, searchContext)
     if (candidates.length === 0) {
-        throw new Error("No eligible older messages were found to compress")
+        return planAutoConsolidationCompression(ctx, sessionID, searchContext)
     }
 
     const transcript = renderTranscript(candidates, ctx.state, {

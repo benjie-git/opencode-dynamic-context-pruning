@@ -7,6 +7,7 @@ export interface PlannerRuntimeInput {
     prompt: string
     sessionID: string
     state: SessionState
+    signal?: AbortSignal
 }
 
 export type PlannerRuntime = (input: PlannerRuntimeInput) => Promise<string>
@@ -24,6 +25,11 @@ export interface CompressRangeEntry {
     startId: string
     endId: string
     summary: string
+    /**
+     * Internal: the summary replaces the consumed block summaries instead of
+     * embedding them as placeholders. Used by automatic consolidation.
+     */
+    replaceSummaries?: boolean
 }
 
 export interface CompressRangeToolArgs {

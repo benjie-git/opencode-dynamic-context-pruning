@@ -21,9 +21,20 @@ export function activeCompressionSavings(state: SessionState, since = 0): number
     for (const blockId of state.prune.messages.activeBlockIds) {
         const block = state.prune.messages.blocksById.get(blockId)
         if (!block?.active || block.createdAt <= since) continue
-        total += Math.max(0, block.compressedTokens - block.summaryTokens)
+
+        // `compressedTokens` only counts messages that were not already
+        // compressed. When this block consumed another active block, that
+        // block's summary also left the context and must count as removed.
+        let removed = block.compressedTokens
+        for (const consumedBlockId of block.consumedBlockIds ?? []) {
+            const consumed = state.prune.messages.blocksById.get(consumedBlockId)
+            if (consumed?.deactivatedByBlockId === block.blockId) {
+                removed += consumed.summaryTokens
+            }
+        }
+        total += removed - block.summaryTokens
     }
-    return total
+    return Math.max(0, total)
 }
 
 /**

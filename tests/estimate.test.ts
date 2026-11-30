@@ -15,6 +15,8 @@ function stateWith(
         compressed: number
         summary: number
         createdAt: number
+        consumed?: number[]
+        deactivatedBy?: number
     }>,
 ): SessionState {
     return {
@@ -30,6 +32,8 @@ function stateWith(
                             compressedTokens: block.compressed,
                             summaryTokens: block.summary,
                             createdAt: block.createdAt,
+                            consumedBlockIds: block.consumed ?? [],
+                            deactivatedByBlockId: block.deactivatedBy,
                         },
                     ]),
                 ),
@@ -67,6 +71,27 @@ test("activeCompressionSavings only counts blocks created after the usage", () =
     assert.equal(activeCompressionSavings(state), 6500)
     assert.equal(activeCompressionSavings(state, 1500), 2000)
     assert.equal(activeCompressionSavings(state, 2500), 0)
+})
+
+test("activeCompressionSavings counts summaries removed by a newer active block", () => {
+    const state = stateWith([
+        {
+            id: 1,
+            compressed: 100,
+            summary: 40,
+            createdAt: 1000,
+            consumed: [2],
+        },
+        {
+            id: 2,
+            active: false,
+            compressed: 0,
+            summary: 60,
+            createdAt: 900,
+            deactivatedBy: 1,
+        },
+    ])
+    assert.equal(activeCompressionSavings(state), 120)
 })
 
 test("effectiveContextTokens subtracts compression applied after the last usage", () => {

@@ -22,6 +22,8 @@ export interface BackgroundCompressionPlan {
     error?: string
     failures: number
     retryAt?: number
+    /** Aborts an in-flight planner request when foreground compression takes over. */
+    abortController?: AbortController
 }
 
 export interface StartBackgroundCompressionInput {
@@ -36,30 +38,34 @@ export interface StartBackgroundCompressionInput {
 }
 
 const plans = new Map<string, BackgroundCompressionPlan>()
-const due = new Map<string, StartBackgroundCompressionInput>()
+const foregroundSessions = new Set<string>()
 
 export function backgroundCompressionEnabled(config: PluginConfig): boolean {
     return config.compress.background.enabled && (config.compress.planner?.enabled ?? false)
 }
 
 /**
- * Records that compression will be needed soon. The planner is started from the
- * session's idle hook instead, so it cannot compete with the step's model request.
+ * Explicit foreground compression wins over speculative background work.
+ * Abort the in-flight planner so it stops competing for the provider and delete
+ * the plan so a late result cannot be applied after the foreground pass.
  */
-export function markBackgroundCompressionDue(input: StartBackgroundCompressionInput): void {
-    due.set(input.sessionID, input)
+export function cancelBackgroundCompression(sessionID: string): void {
+    const plan = plans.get(sessionID)
+    plan?.abortController?.abort()
+    plans.delete(sessionID)
 }
 
-export function takeDueBackgroundCompression(
-    sessionID: string,
-): StartBackgroundCompressionInput | undefined {
-    const input = due.get(sessionID)
-    due.delete(sessionID)
-    return input
+export function beginForegroundCompression(sessionID: string): void {
+    foregroundSessions.add(sessionID)
+    cancelBackgroundCompression(sessionID)
 }
 
-export function clearBackgroundCompressionDue(sessionID: string): void {
-    due.delete(sessionID)
+export function endForegroundCompression(sessionID: string): void {
+    foregroundSessions.delete(sessionID)
+}
+
+export function foregroundCompressionActive(sessionID: string): boolean {
+    return foregroundSessions.has(sessionID)
 }
 
 export interface BackgroundCompressionSnapshot {
@@ -84,9 +90,36 @@ export function backgroundCompressionStatus(sessionID: string): BackgroundCompre
     }
 }
 
+/**
+ * A ready plan can still fail when it is applied (for example because it would
+ * not remove more context than its summaries add). Keep a failed entry so the
+ * next idle turn does not immediately repeat the same deterministic mistake.
+ */
+export function recordBackgroundCompressionFailure(
+    sessionID: string,
+    mode: CompressionMode,
+    error: string,
+): void {
+    const existing = plans.get(sessionID)
+    const failures = (existing?.failures ?? 0) + 1
+    plans.set(sessionID, {
+        sessionID,
+        mode,
+        topic: existing?.topic ?? TOPIC,
+        createdAt: Date.now(),
+        status: "failed",
+        error,
+        failures,
+        retryAt: Date.now() + FAILURE_COOLDOWN_MS,
+    })
+}
+
 export function startBackgroundCompression(input: StartBackgroundCompressionInput): boolean {
     const { ctx, sessionID } = input
     if (!backgroundCompressionEnabled(ctx.config)) {
+        return false
+    }
+    if (foregroundCompressionActive(sessionID)) {
         return false
     }
     if (ctx.state.compressPermission !== "allow") {
@@ -128,6 +161,7 @@ export function startBackgroundCompression(input: StartBackgroundCompressionInpu
         createdAt: Date.now(),
         status: "running",
         failures: existing?.failures ?? 0,
+        abortController: new AbortController(),
     }
     plans.set(sessionID, plan)
     void runPlan(plan, input)
@@ -139,18 +173,26 @@ async function runPlan(
     input: StartBackgroundCompressionInput,
 ): Promise<void> {
     const { ctx, sessionID, searchContext } = input
+    const planner = ctx.planner
+    const planCtx: ToolContext = planner
+        ? {
+              ...ctx,
+              planner: (plannerInput) =>
+                  planner({ ...plannerInput, signal: plan.abortController?.signal }),
+          }
+        : ctx
     try {
         const entries =
             plan.mode === "range"
                 ? await planAutoRangeCompression(
-                      ctx,
+                      planCtx,
                       sessionID,
                       plan.topic,
                       undefined,
                       searchContext,
                   )
                 : await planAutoMessageCompression(
-                      ctx,
+                      planCtx,
                       sessionID,
                       plan.topic,
                       undefined,

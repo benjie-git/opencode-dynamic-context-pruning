@@ -162,7 +162,14 @@ export function resolveSelection(
     const selectedMessageIds = new Set(messageIds)
     const summariesInSelection: Array<{ blockId: number; rawIndex: number }> = []
     for (const summary of context.summaryByBlockId.values()) {
-        if (!selectedMessageIds.has(summary.anchorMessageId)) {
+        // A block can begin before the selected range (its anchor is outside it)
+        // while its effective messages overlap the range. It must still be
+        // consumed, otherwise the new block would overlap an active block and
+        // count as newly compressed for no additional token savings.
+        const overlaps = summary.effectiveMessageIds.some((messageId) =>
+            selectedMessageIds.has(messageId),
+        )
+        if (!selectedMessageIds.has(summary.anchorMessageId) && !overlaps) {
             continue
         }
 

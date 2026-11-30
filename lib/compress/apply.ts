@@ -21,6 +21,7 @@ import type {
     ResolvedMessageCompression,
     ResolvedRangeCompression,
     SearchContext,
+    SelectionResolution,
     ToolContext,
 } from "./types"
 
@@ -29,9 +30,113 @@ export interface CompressionToolMeta {
     callID?: string
 }
 
+export interface ApplyCompressionOptions {
+    /**
+     * Reject a batch that would not remove more context than its summaries add.
+     * Background compression uses this so a planner mistake cannot silently grow
+     * the session. Interactive/manual compression may intentionally trade size for
+     * a cleaner summary, so it leaves this off.
+     */
+    requireSavings?: boolean
+}
+
 export interface AppliedCompression {
     notifications: NotificationEntry[]
     totalCompressedMessages: number
+}
+
+interface CompressionBudget {
+    removedTokens: number
+    summaryTokens: number
+    netTokens: number
+    startId: string
+    endId: string
+}
+
+function activeBlockIds(state: ToolContext["state"]): Set<number> {
+    const ids = new Set<number>()
+    for (const blockId of state.prune.messages.activeBlockIds) {
+        if (state.prune.messages.blocksById.get(blockId)?.active) {
+            ids.add(blockId)
+        }
+    }
+    return ids
+}
+
+/**
+ * Tokens that the new block would actually remove from the current context.
+ * Messages already covered by an active block do not count again; if that block
+ * is consumed, only its summary stops being present, which is counted separately.
+ */
+function removedTokensForSelection(
+    state: ToolContext["state"],
+    selection: SelectionResolution,
+    consumedBlockIds: number[] = [],
+): number {
+    const active = activeBlockIds(state)
+    const consumed = new Set(consumedBlockIds)
+    let removed = 0
+
+    for (const messageId of selection.messageIds) {
+        const entry = state.prune.messages.byMessageId.get(messageId)
+        const activeOutsideBatch =
+            entry?.activeBlockIds.some(
+                (blockId) => active.has(blockId) && !consumed.has(blockId),
+            ) ?? false
+        if (activeOutsideBatch) {
+            continue
+        }
+        removed += selection.messageTokenById.get(messageId) ?? entry?.tokenCount ?? 0
+    }
+
+    for (const blockId of consumed) {
+        if (!active.has(blockId)) {
+            continue
+        }
+        const block = state.prune.messages.blocksById.get(blockId)
+        if (block?.active) {
+            removed += block.summaryTokens
+        }
+    }
+
+    return removed
+}
+
+function summaryTokensFor(state: ToolContext["state"], summary: string): number {
+    // The real block ID is only a header/footer digit or two; using 1 here keeps
+    // the estimate allocation-free while matching the final token count.
+    return countTokens(wrapCompressedSummary(1, summary, state.idFormat))
+}
+
+function rangeBudget(
+    state: ToolContext["state"],
+    selection: SelectionResolution,
+    startId: string,
+    endId: string,
+    consumedBlockIds: number[],
+    summaryTokens: number,
+): CompressionBudget {
+    const removedTokens = removedTokensForSelection(state, selection, consumedBlockIds)
+    return {
+        removedTokens,
+        summaryTokens,
+        netTokens: removedTokens - summaryTokens,
+        startId,
+        endId,
+    }
+}
+
+function assertSavings(budgets: CompressionBudget[]): void {
+    for (const budget of budgets) {
+        if (budget.netTokens > 0) {
+            continue
+        }
+        throw new Error(
+            `Compression would not reduce context (${budget.startId}..${budget.endId}): ` +
+                `~${budget.removedTokens} tokens removed but the new summary is ~${budget.summaryTokens} tokens. ` +
+                "Choose a larger range of uncompressed messages or a shorter summary.",
+        )
+    }
 }
 
 export async function applyResolvedRangeCompression(
@@ -40,6 +145,7 @@ export async function applyResolvedRangeCompression(
     topic: string,
     plans: ResolvedRangeCompression[],
     meta: CompressionToolMeta,
+    options: ApplyCompressionOptions = {},
 ): Promise<AppliedCompression> {
     const notifications: NotificationEntry[] = []
     const preparedPlans: Array<{
@@ -52,22 +158,36 @@ export async function applyResolvedRangeCompression(
     let totalCompressedMessages = 0
 
     for (const plan of plans) {
-        const parsedPlaceholders = parseBlockPlaceholders(plan.entry.summary, ctx.state.idFormat)
-        const missingBlockIds = validateSummaryPlaceholders(
-            parsedPlaceholders,
-            plan.selection.requiredBlockIds,
-            plan.selection.startReference,
-            plan.selection.endReference,
-            searchContext.summaryByBlockId,
-        )
+        // Only automatic background consolidation may replace old summaries
+        // outright. A manual tool call must still use placeholders so content is
+        // not lost when the model omits a nested summary.
+        const replaceSummaries =
+            options.requireSavings === true && plan.entry.replaceSummaries === true
+        const parsedPlaceholders = replaceSummaries
+            ? []
+            : parseBlockPlaceholders(plan.entry.summary, ctx.state.idFormat)
+        const missingBlockIds = replaceSummaries
+            ? []
+            : validateSummaryPlaceholders(
+                  parsedPlaceholders,
+                  plan.selection.requiredBlockIds,
+                  plan.selection.startReference,
+                  plan.selection.endReference,
+                  searchContext.summaryByBlockId,
+              )
 
-        const injected = injectBlockPlaceholders(
-            plan.entry.summary,
-            parsedPlaceholders,
-            searchContext.summaryByBlockId,
-            plan.selection.startReference,
-            plan.selection.endReference,
-        )
+        const injected = replaceSummaries
+            ? {
+                  expandedSummary: plan.entry.summary,
+                  consumedBlockIds: [...new Set(plan.selection.requiredBlockIds)],
+              }
+            : injectBlockPlaceholders(
+                  plan.entry.summary,
+                  parsedPlaceholders,
+                  searchContext.summaryByBlockId,
+                  plan.selection.startReference,
+                  plan.selection.endReference,
+              )
 
         const summaryWithUsers = appendProtectedUserMessages(
             injected.expandedSummary,
@@ -96,13 +216,18 @@ export async function applyResolvedRangeCompression(
             ctx.config.protectedFilePatterns,
         )
 
-        const completedSummary = appendMissingBlockSummaries(
-            summaryWithTools,
-            missingBlockIds,
-            searchContext.summaryByBlockId,
-            injected.consumedBlockIds,
-            ctx.state.idFormat,
-        )
+        const completedSummary = replaceSummaries
+            ? {
+                  expandedSummary: summaryWithTools,
+                  consumedBlockIds: injected.consumedBlockIds,
+              }
+            : appendMissingBlockSummaries(
+                  summaryWithTools,
+                  missingBlockIds,
+                  searchContext.summaryByBlockId,
+                  injected.consumedBlockIds,
+                  ctx.state.idFormat,
+              )
 
         preparedPlans.push({
             entry: plan.entry,
@@ -111,6 +236,21 @@ export async function applyResolvedRangeCompression(
             finalSummary: completedSummary.expandedSummary,
             consumedBlockIds: completedSummary.consumedBlockIds,
         })
+    }
+
+    if (options.requireSavings) {
+        assertSavings(
+            preparedPlans.map((preparedPlan) =>
+                rangeBudget(
+                    ctx.state,
+                    preparedPlan.selection,
+                    preparedPlan.entry.startId,
+                    preparedPlan.entry.endId,
+                    preparedPlan.consumedBlockIds,
+                    summaryTokensFor(ctx.state, preparedPlan.finalSummary),
+                ),
+            ),
+        )
     }
 
     const runId = allocateRunId(ctx.state)
@@ -163,6 +303,7 @@ export async function applyResolvedMessageCompression(
     topic: string,
     plans: ResolvedMessageCompression[],
     meta: CompressionToolMeta,
+    options: ApplyCompressionOptions = {},
 ): Promise<AppliedCompression> {
     const notifications: NotificationEntry[] = []
     const preparedPlans: Array<{
@@ -191,6 +332,21 @@ export async function applyResolvedMessageCompression(
         )
 
         preparedPlans.push({ plan, summaryWithTools })
+    }
+
+    if (options.requireSavings) {
+        assertSavings(
+            preparedPlans.map(({ plan, summaryWithTools }) =>
+                rangeBudget(
+                    ctx.state,
+                    plan.selection,
+                    plan.entry.messageId,
+                    plan.entry.messageId,
+                    [],
+                    summaryTokensFor(ctx.state, summaryWithTools),
+                ),
+            ),
+        )
     }
 
     const runId = allocateRunId(ctx.state)

@@ -145,6 +145,29 @@ test("autoCandidates excludes the latest user request", () => {
     )
 })
 
+test("autoCandidates excludes messages covered by an active compression block", () => {
+    const state = stateWithModel()
+    const messages = [userMessage("msg_1", "old"), userMessage("msg_2", "latest")]
+    state.prune.messages.blocksById.set(1, {
+        blockId: 1,
+        active: true,
+        anchorMessageId: "msg_1",
+        effectiveMessageIds: ["msg_1"],
+        summary: "[Compressed conversation section]\nold summary",
+    } as never)
+
+    const ctx = {
+        state,
+        config: { compress: { mode: "range" } },
+    } as unknown as ToolContext
+    const candidates = autoCandidates(ctx, {
+        rawMessages: messages,
+        rawMessagesById: new Map(messages.map((message) => [message.info.id, message])),
+    } as never)
+
+    assert.deepEqual(candidates, [])
+})
+
 test("renderTranscript includes active compressed block summaries", () => {
     const state = stateWithModel()
     state.prune.messages.blocksById.set(1, {

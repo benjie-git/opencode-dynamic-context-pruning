@@ -8,10 +8,14 @@ import { compactionInfo, dropUnavailableVariant, resolvePlannerModel } from "../
 import {
     backgroundCompressionEnabled,
     backgroundCompressionStatus,
+    beginForegroundCompression,
+    cancelBackgroundCompression,
+    endForegroundCompression,
+    foregroundCompressionActive,
     isBackgroundCompressionPlanCurrent,
+    recordBackgroundCompressionFailure,
     startBackgroundCompression,
     takeBackgroundCompressionPlan,
-    takeDueBackgroundCompression,
 } from "../compress/precompute"
 import { applyResolvedMessageCompression, applyResolvedRangeCompression } from "../compress/apply"
 import {
@@ -273,7 +277,7 @@ export async function setup(ctx: Plugin.Context) {
                 const backgroundStatus = backgroundCompressionStatus(event.sessionID).status
                 // A restarted session has no in-memory plan yet (status "idle"), so the
                 // first turn after a restart would otherwise receive the over-max nudge
-                // and plan in the main session. The idle hook starts a plan instead.
+                // and plan in the main session. The idle handler starts a plan instead.
                 const canPlanInBackground =
                     backgroundCompressionEnabled(config) &&
                     state.compressPermission === "allow" &&
@@ -295,36 +299,6 @@ export async function setup(ctx: Plugin.Context) {
                     suppressNudges,
                 )
                 injectMessageIds(state, config, view.messages, priorities)
-
-                if (kind === "context") {
-                    const usage = isContextOverLimits(
-                        config,
-                        state,
-                        event.model.providerID,
-                        event.model.id,
-                        view.messages,
-                    )
-                    const lead = resolveBackgroundLeadTokens(
-                        config.compress.background.lead,
-                        usage.baseMaxContextLimit,
-                    )
-                    if (
-                        usage.baseMaxContextLimit !== undefined &&
-                        usage.effectiveTokens >= usage.baseMaxContextLimit - (lead ?? 0)
-                    ) {
-                        // Do not depend on the idle hook: it may not run for this session
-                        // (or may fail to load it), which previously left the session
-                        // over budget with nudges suppressed and no plan started.
-                        scheduleBackgroundCompression(
-                            state,
-                            event.sessionID,
-                            messages,
-                            buildSearchContext(state, messages),
-                            modelKey,
-                            usage.effectiveTokens,
-                        )
-                    }
-                }
 
                 applyPendingManualTrigger(state, view.messages, logger)
                 event.messages = view.restore()
@@ -356,6 +330,7 @@ export async function setup(ctx: Plugin.Context) {
         messages: WithParts[],
         modelKey: string | undefined,
     ): Promise<boolean> {
+        if (foregroundCompressionActive(sessionID)) return false
         const plan = takeBackgroundCompressionPlan(sessionID)
         if (!plan) return false
         if (!isBackgroundCompressionPlanCurrent(plan, messages, modelKey)) {
@@ -382,6 +357,7 @@ export async function setup(ctx: Plugin.Context) {
                     plan.topic,
                     resolved,
                     {},
+                    { requireSavings: true },
                 ))
             } else {
                 const resolved = resolveMessages(
@@ -402,6 +378,7 @@ export async function setup(ctx: Plugin.Context) {
                     plan.topic,
                     resolved.plans,
                     {},
+                    { requireSavings: true },
                 ))
             }
             await finalizeSession(
@@ -422,42 +399,20 @@ export async function setup(ctx: Plugin.Context) {
             })
             return true
         } catch (cause) {
+            const message = cause instanceof Error ? cause.message : String(cause)
+            recordBackgroundCompressionFailure(sessionID, plan.mode, message)
             logger.warn("Discarded background compression plan", {
                 sessionID,
-                error: cause instanceof Error ? cause.message : String(cause),
+                error: message,
             })
             return false
         }
     }
 
-    // Starts planning just after the current context hook returns, so the request is
-    // already on its way while the planner runs (providers accept concurrent requests).
-    function scheduleBackgroundCompression(
-        state: SessionState,
-        sessionID: string,
-        messages: WithParts[],
-        searchContext: ReturnType<typeof buildSearchContext>,
-        modelKey: string | undefined,
-        currentTokens: number,
-    ): void {
-        setTimeout(() => {
-            startBackgroundCompression({
-                ctx: compressionContext(state),
-                sessionID,
-                messages,
-                searchContext,
-                modelKey,
-                currentTokens,
-                onReady: () => {
-                    void serial(sessionID, () => applyReadyBackgroundCompression(sessionID))
-                },
-            })
-        }, 250)
-    }
-
     // Applies a plan that finished while the session was idle. This keeps the next
     // request from paying for compression inside its context hook.
     async function applyReadyBackgroundCompression(sessionID: string): Promise<void> {
+        if (foregroundCompressionActive(sessionID)) return
         if (backgroundCompressionStatus(sessionID).status !== "ready") return
         let loaded
         try {
@@ -478,20 +433,11 @@ export async function setup(ctx: Plugin.Context) {
         )
     }
 
-    // Runs while the session is idle, so a ready plan is applied before the next request
+    // Runs at the end of a turn, so a ready plan is applied before the next request
     // instead of synchronously inside its context hook.
     async function runIdleBackgroundCompression(sessionID: string): Promise<void> {
-        const due = takeDueBackgroundCompression(sessionID)
-        // A restarted session can already be over the limit without ever having marked a
-        // plan due, so inspect over-limit sessions instead of bailing out here.
-        if (
-            !due &&
-            backgroundCompressionStatus(sessionID).status === "idle" &&
-            !backgroundCompressionEnabled(config)
-        ) {
-            return
-        }
-
+        if (!backgroundCompressionEnabled(config)) return
+        if (foregroundCompressionActive(sessionID)) return
         let loaded
         try {
             loaded = await load(sessionID)
@@ -507,28 +453,9 @@ export async function setup(ctx: Plugin.Context) {
         const modelKey = providerID && modelID ? `${providerID}/${modelID}` : undefined
         const usage = isContextOverLimits(config, state, providerID, modelID, messages)
 
-        const overBaseMax =
-            usage.baseMaxContextLimit !== undefined &&
-            usage.effectiveTokens > usage.baseMaxContextLimit
-        if (usage.overMaxLimit || overBaseMax) {
-            if (await applyBackgroundPlan(sessionID, state, messages, modelKey)) return
-            // Over-limit sessions are past the lead window by definition. Start planning
-            // anyway so a session that was already over the limit (for example after a
-            // restart, when in-memory plans are gone) can still compress in the background.
-            startBackgroundCompression({
-                ctx: compressionContext(state),
-                sessionID,
-                messages,
-                searchContext: buildSearchContext(state, messages),
-                modelKey,
-                currentTokens: usage.effectiveTokens,
-                onReady: () => {
-                    void serial(sessionID, () => applyReadyBackgroundCompression(sessionID))
-                },
-            })
-            return
-        }
-        if (!due || usage.baseMaxContextLimit === undefined) return
+        // A ready plan may have finished just before the session went idle.
+        if (await applyBackgroundPlan(sessionID, state, messages, modelKey)) return
+        if (usage.baseMaxContextLimit === undefined) return
 
         const lead = resolveBackgroundLeadTokens(
             config.compress.background.lead,
@@ -536,7 +463,24 @@ export async function setup(ctx: Plugin.Context) {
         )
         if (lead === undefined) return
         if (usage.effectiveTokens < usage.baseMaxContextLimit - lead) return
-        startBackgroundCompression(due)
+        startBackgroundCompression({
+            ctx: compressionContext(state),
+            sessionID,
+            messages,
+            searchContext: buildSearchContext(state, messages),
+            modelKey,
+            currentTokens: usage.effectiveTokens,
+            onReady: () => {
+                void serial(sessionID, () => applyReadyBackgroundCompression(sessionID))
+            },
+        })
+    }
+
+    // `experimental.idle` and the session.idle event describe the same transition in
+    // different OpenCode versions. Both are safe to handle: startBackgroundCompression
+    // ignores a session that already has a running or ready plan.
+    function handleIdle(sessionID: string): void {
+        void serial(sessionID, () => runIdleBackgroundCompression(sessionID))
     }
 
     // OpenCode runs model requests from the context hook. Starting the planner there made
@@ -549,11 +493,31 @@ export async function setup(ctx: Plugin.Context) {
         ): Promise<unknown>
     }
     await idleSession.hook("experimental.idle", (event) => {
-        // Serialize with context hooks so state cannot change under a request.
-        void serial(event.sessionID, () => runIdleBackgroundCompression(event.sessionID))
+        handleIdle(event.sessionID)
     })
 
-    const planner: PlannerRuntime = async ({ prompt, state: plannerState }) => {
+    const eventAbort = new AbortController()
+    void (async () => {
+        try {
+            for await (const event of ctx.event.subscribe({ signal: eventAbort.signal })) {
+                if (event.type === "session.idle") {
+                    handleIdle(event.data.sessionID)
+                } else if (event.type === "session.compaction.started") {
+                    // Native compaction is foreground work: do not let a speculative
+                    // planner keep running against the pre-compaction history.
+                    cancelBackgroundCompression(event.data.sessionID)
+                }
+            }
+        } catch (cause) {
+            if (!eventAbort.signal.aborted) {
+                logger.warn("DCP event subscription ended", {
+                    error: cause instanceof Error ? cause.message : String(cause),
+                })
+            }
+        }
+    })()
+
+    const planner: PlannerRuntime = async ({ prompt, state: plannerState, signal }) => {
         const resolved = resolvePlannerModel(config, plannerState)
         if (!resolved) {
             throw new Error(
@@ -569,7 +533,7 @@ export async function setup(ctx: Plugin.Context) {
                 variant: resolved.variant,
             })
         }
-        const { text } = await ctx.generate.text({ prompt, model })
+        const { text } = await ctx.generate.text({ prompt, model }, signal ? { signal } : undefined)
         return text
     }
 
@@ -596,52 +560,57 @@ export async function setup(ctx: Plugin.Context) {
                 options: { codemode: false, permission: "compress" },
                 execute: (input, context) =>
                     serial(context.sessionID, async () => {
-                        const { state } = await load(context.sessionID, context.agent)
-                        allowed(state)
-                        const started = Date.now()
-                        const legacy = define(state)
-                        const content = await legacy.execute(input, {
-                            sessionID: context.sessionID,
-                            messageID: context.messageID,
-                            callID: context.id,
-                            agent: context.agent,
-                            directory: ctx.location.directory,
-                            worktree: ctx.location.directory,
-                            abort: new AbortController().signal,
-                            ask: async () => {
-                                allowed(state)
-                                if (state.compressPermission !== "ask") return
-                                if (!permission.assert)
-                                    throw new Error(
-                                        "DCP: compress permission 'ask' requires OpenCode 2.0.29 or newer. Compression was not performed.",
-                                    )
-                                await permission.assert({
-                                    sessionID: context.sessionID,
-                                    agent: context.agent,
-                                    action: "compress",
-                                    resources: ["*"],
-                                    save: ["*"],
-                                    source: {
-                                        type: "tool",
-                                        messageID: context.messageID,
-                                        id: context.id,
-                                    },
-                                })
-                            },
-                            metadata: ({ title }: { title?: string }) => {
-                                void context.progress({ title })
-                            },
-                        } as Parameters<typeof legacy.execute>[1])
-                        attachCompressionDuration(
-                            state.prune.messages,
-                            context.messageID,
-                            context.id,
-                            Date.now() - started,
-                        )
-                        await saveSessionState(state, logger)
-                        // Both shared compression executors return text; the V1 helper's
-                        // public return type also permits unrelated attachment results.
-                        return { content: content as string }
+                        beginForegroundCompression(context.sessionID)
+                        try {
+                            const { state } = await load(context.sessionID, context.agent)
+                            allowed(state)
+                            const started = Date.now()
+                            const legacy = define(state)
+                            const content = await legacy.execute(input, {
+                                sessionID: context.sessionID,
+                                messageID: context.messageID,
+                                callID: context.id,
+                                agent: context.agent,
+                                directory: ctx.location.directory,
+                                worktree: ctx.location.directory,
+                                abort: new AbortController().signal,
+                                ask: async () => {
+                                    allowed(state)
+                                    if (state.compressPermission !== "ask") return
+                                    if (!permission.assert)
+                                        throw new Error(
+                                            "DCP: compress permission 'ask' requires OpenCode 2.0.29 or newer. Compression was not performed.",
+                                        )
+                                    await permission.assert({
+                                        sessionID: context.sessionID,
+                                        agent: context.agent,
+                                        action: "compress",
+                                        resources: ["*"],
+                                        save: ["*"],
+                                        source: {
+                                            type: "tool",
+                                            messageID: context.messageID,
+                                            id: context.id,
+                                        },
+                                    })
+                                },
+                                metadata: ({ title }: { title?: string }) => {
+                                    void context.progress({ title })
+                                },
+                            } as Parameters<typeof legacy.execute>[1])
+                            attachCompressionDuration(
+                                state.prune.messages,
+                                context.messageID,
+                                context.id,
+                                Date.now() - started,
+                            )
+                            await saveSessionState(state, logger)
+                            // Both shared compression executors return text; the V1 helper's
+                            // public return type also permits unrelated attachment results.
+                            return { content: content as string }
+                        } finally {
+                            endForegroundCompression(context.sessionID)
+                        }
                     }),
             }),
         )
@@ -747,6 +716,7 @@ export async function setup(ctx: Plugin.Context) {
     })
     logger.info("DCP V2 initialized")
     return () => {
+        eventAbort.abort()
         sessions.clear()
         limits.clear()
     }

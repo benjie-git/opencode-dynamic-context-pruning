@@ -59,6 +59,7 @@ export function resolveRanges(
             startId: entry.startId.trim(),
             endId: entry.endId.trim(),
             summary: entry.summary ?? "",
+            replaceSummaries: entry.replaceSummaries,
         }
 
         const { startReference, endReference } = resolveBoundaryIds(

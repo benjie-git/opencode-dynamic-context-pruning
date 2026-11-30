@@ -11,11 +11,12 @@ import { applyResolvedRangeCompression } from "../lib/compress/apply"
 import { resolveRanges } from "../lib/compress/range-utils"
 import { prune } from "../lib/messages/prune"
 import {
+    beginForegroundCompression,
+    cancelBackgroundCompression,
+    endForegroundCompression,
     isBackgroundCompressionPlanCurrent,
-    markBackgroundCompressionDue,
     startBackgroundCompression,
     takeBackgroundCompressionPlan,
-    takeDueBackgroundCompression,
 } from "../lib/compress/precompute"
 import { resolveBackgroundLeadTokens } from "../lib/messages/inject/utils"
 
@@ -286,19 +287,34 @@ test("lead tokens accept numbers and percentages of the resolved max", () => {
     assert.equal(resolveBackgroundLeadTokens(-5, 100000), 0)
 })
 
-test("a queued background request is taken exactly once", () => {
+test("foreground compression prevents a background plan from starting", async () => {
     const state = createSessionState()
+    state.compressPermission = "allow"
     const raw = messages()
+    const config = buildConfig()
+    const ctx = {
+        client: {},
+        state,
+        logger: new Logger(false),
+        config,
+        prompts: { reload() {}, getRuntimePrompts: () => ({}) },
+        planner: async () => {
+            throw new Error("planner should not be called")
+        },
+    }
     const request = {
-        ctx: {} as never,
-        sessionID: "ses-precheck-due",
+        ctx: ctx as any,
+        sessionID: "ses-foreground-guard",
         messages: raw,
         searchContext: buildSearchContext(state, raw),
         modelKey: "anthropic/claude-test",
         currentTokens: 130000,
     }
 
-    markBackgroundCompressionDue(request as never)
-    assert.equal(takeDueBackgroundCompression("ses-precheck-due"), request)
-    assert.equal(takeDueBackgroundCompression("ses-precheck-due"), undefined)
+    beginForegroundCompression(request.sessionID)
+    assert.equal(startBackgroundCompression(request), false)
+    endForegroundCompression(request.sessionID)
+    assert.equal(startBackgroundCompression(request), true)
+    cancelBackgroundCompression(request.sessionID)
+    await new Promise((resolve) => setTimeout(resolve, 20))
 })

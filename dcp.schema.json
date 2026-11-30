@@ -198,13 +198,13 @@
                 },
                 "background": {
                     "type": "object",
-                    "description": "Precompute a compression plan before maxContextLimit is reached, then apply it when compression becomes due. Requires compress.planner.enabled.",
+                    "description": "Precompute a compression plan at the end of a turn once the context is within lead of maxContextLimit, then apply it while the session is idle. Requires compress.planner.enabled.",
                     "additionalProperties": false,
                     "properties": {
                         "enabled": {
                             "type": "boolean",
                             "default": true,
-                            "description": "Precompute compression in the background while the context approaches maxContextLimit."
+                            "description": "Precompute compression at the end of a turn while the context approaches maxContextLimit."
                         },
                         "lead": {
                             "description": "How far below maxContextLimit precomputation starts. Accepts a token count or a percentage of the resolved max limit. Defaults to \"15%\".",
