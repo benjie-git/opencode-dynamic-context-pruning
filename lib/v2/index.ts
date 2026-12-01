@@ -4,7 +4,12 @@ import { getConfig } from "../config"
 import { Logger } from "../logger"
 import { PromptStore } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
-import { compactionInfo, dropUnavailableVariant, resolvePlannerModel } from "../compress/planner"
+import {
+    compactionInfo,
+    dropUnavailableVariant,
+    hasAutoCompressionCandidate,
+    resolvePlannerModel,
+} from "../compress/planner"
 import {
     backgroundCompressionEnabled,
     backgroundCompressionStatus,
@@ -409,8 +414,7 @@ export async function setup(ctx: Plugin.Context) {
         }
     }
 
-    // Applies a plan that finished while the session was idle. This keeps the next
-    // request from paying for compression inside its context hook.
+    // Applies a plan as soon as it finishes, so the next request can use it.
     async function applyReadyBackgroundCompression(sessionID: string): Promise<void> {
         if (foregroundCompressionActive(sessionID)) return
         if (backgroundCompressionStatus(sessionID).status !== "ready") return
@@ -433,9 +437,10 @@ export async function setup(ctx: Plugin.Context) {
         )
     }
 
-    // Runs at the end of a turn, so a ready plan is applied before the next request
-    // instead of synchronously inside its context hook.
-    async function runIdleBackgroundCompression(sessionID: string): Promise<void> {
+    // Runs at the end of a generation step and when the session goes idle. A tool
+    // loop can cross the limit inside a single turn, so waiting for session.idle is
+    // too late; the step boundary gives the planner the tool-execution gap to run in.
+    async function runEndOfGenerationCompression(sessionID: string): Promise<void> {
         if (!backgroundCompressionEnabled(config)) return
         if (foregroundCompressionActive(sessionID)) return
         let loaded
@@ -463,11 +468,17 @@ export async function setup(ctx: Plugin.Context) {
         )
         if (lead === undefined) return
         if (usage.effectiveTokens < usage.baseMaxContextLimit - lead) return
+
+        const compression = compressionContext(state)
+        const searchContext = buildSearchContext(state, messages)
+        // A fresh step can be over the threshold before it has anything old
+        // enough to compress. Do not start a plan that is guaranteed to fail.
+        if (!hasAutoCompressionCandidate(compression, searchContext)) return
         startBackgroundCompression({
-            ctx: compressionContext(state),
+            ctx: compression,
             sessionID,
             messages,
-            searchContext: buildSearchContext(state, messages),
+            searchContext,
             modelKey,
             currentTokens: usage.effectiveTokens,
             onReady: () => {
@@ -476,16 +487,17 @@ export async function setup(ctx: Plugin.Context) {
         })
     }
 
-    // `experimental.idle` and the session.idle event describe the same transition in
-    // different OpenCode versions. Both are safe to handle: startBackgroundCompression
-    // ignores a session that already has a running or ready plan.
-    function handleIdle(sessionID: string): void {
-        void serial(sessionID, () => runIdleBackgroundCompression(sessionID))
+    // Step boundaries, `experimental.idle`, and the session.idle event all describe
+    // points where the main model is no longer generating. They are safe to handle
+    // repeatedly: startBackgroundCompression ignores a session that already has a
+    // running or ready plan.
+    function handleEndOfGeneration(sessionID: string): void {
+        void serial(sessionID, () => runEndOfGenerationCompression(sessionID))
     }
 
     // OpenCode runs model requests from the context hook. Starting the planner there made
     // it compete with (and on single-slot providers delay) the step's own request, so the
-    // planner starts only once the turn's model work has finished.
+    // planner starts only after a generation step has finished.
     const idleSession = ctx.session as typeof ctx.session & {
         hook(
             name: "experimental.idle",
@@ -493,15 +505,19 @@ export async function setup(ctx: Plugin.Context) {
         ): Promise<unknown>
     }
     await idleSession.hook("experimental.idle", (event) => {
-        handleIdle(event.sessionID)
+        handleEndOfGeneration(event.sessionID)
     })
 
     const eventAbort = new AbortController()
     void (async () => {
         try {
             for await (const event of ctx.event.subscribe({ signal: eventAbort.signal })) {
-                if (event.type === "session.idle") {
-                    handleIdle(event.data.sessionID)
+                if (event.type === "session.step.ended") {
+                    // A long tool loop can cross the limit without ever reaching
+                    // session.idle. Start planning while its tools are running.
+                    handleEndOfGeneration(event.data.sessionID)
+                } else if (event.type === "session.idle") {
+                    handleEndOfGeneration(event.data.sessionID)
                 } else if (event.type === "session.compaction.started") {
                     // Native compaction is foreground work: do not let a speculative
                     // planner keep running against the pre-compaction history.

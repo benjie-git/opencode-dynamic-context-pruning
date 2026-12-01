@@ -80,6 +80,23 @@ function messages(sessionID: string): WithParts[] {
     ] as unknown as WithParts[]
 }
 
+function longTurnMessages(sessionID: string): WithParts[] {
+    const base = messages(sessionID)
+    const assistants: WithParts[] = []
+    for (let index = 4; index <= 10; index++) {
+        assistants.push({
+            info: {
+                id: `msg-assistant-${index}`,
+                role: "assistant",
+                sessionID,
+                time: { created: index },
+            } as WithParts["info"],
+            parts: [{ type: "text", text: `Closed tool step ${index}` }],
+        } as unknown as WithParts)
+    }
+    return [base[0]!, base[1]!, base[2]!, ...assistants]
+}
+
 function buildTool(
     rawMessages: WithParts[],
     prompts: string[],
@@ -177,6 +194,20 @@ test("planner auto range ignores selections outside the candidate window", async
         messages(sessionID),
         [],
         '{"ranges":[{"startId":"m0003","endId":"m0003","summary":"Latest request."}]}',
+    )
+
+    await assert.rejects(
+        tool.execute({ topic: "Old context" }, runContext(sessionID)),
+        /selected no ranges/,
+    )
+})
+
+test("planner auto range rejects a range crossing the latest user request", async () => {
+    const sessionID = `ses_planner_auto_cross_user_${Date.now()}`
+    const tool = buildTool(
+        longTurnMessages(sessionID),
+        [],
+        '{"ranges":[{"startId":"m0001","endId":"m0005","summary":"Too broad."}]}',
     )
 
     await assert.rejects(

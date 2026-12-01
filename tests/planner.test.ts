@@ -33,6 +33,13 @@ function userMessage(id: string, text: string, model?: unknown): WithParts {
     } as unknown as WithParts
 }
 
+function assistantMessage(id: string, text = "step"): WithParts {
+    return {
+        info: { id, role: "assistant" },
+        parts: [{ type: "text", text }],
+    } as unknown as WithParts
+}
+
 test("parsePlannerModel parses object and variant forms", () => {
     const parsed = parsePlannerModel({
         providerID: "opencode",
@@ -142,6 +149,36 @@ test("autoCandidates excludes the latest user request", () => {
     assert.deepEqual(
         candidates.map((message) => message.info.id),
         ["msg_1"],
+    )
+})
+
+test("autoCandidates includes older current-turn steps but keeps the latest request and recent tail", () => {
+    const state = stateWithModel()
+    const messages = [
+        userMessage("msg_1", "old"),
+        userMessage("msg_2", "latest"),
+        assistantMessage("msg_3"),
+        assistantMessage("msg_4"),
+        assistantMessage("msg_5"),
+        assistantMessage("msg_6"),
+        assistantMessage("msg_7"),
+        assistantMessage("msg_8"),
+    ]
+    for (let index = 3; index <= 8; index++) {
+        state.messageIds.byRawId.set(`msg_${index}`, `@${index}@`)
+        state.messageIds.byRef.set(`@${index}@`, `msg_${index}`)
+    }
+    const ctx = {
+        state,
+        config: { compress: { mode: "range" } },
+    } as unknown as ToolContext
+    const candidates = autoCandidates(ctx, {
+        rawMessages: messages,
+        rawMessagesById: new Map(messages.map((message) => [message.info.id, message])),
+    } as never)
+    assert.deepEqual(
+        candidates.map((message) => message.info.id),
+        ["msg_1", "msg_3", "msg_4"],
     )
 })
 

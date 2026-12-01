@@ -339,8 +339,8 @@ ${topic ? `The main agent requested this compression with the topic: "${topic}".
 ${focus?.trim() ? `Additional focus from the main agent: "${focus.trim()}"` : ""}
 
 Your job:
-1. Choose one or more NON-OVERLAPPING contiguous ranges of older conversation messages that are safe to compress.
-2. Do NOT select the most recent user request or anything that is still needed verbatim for the active task.
+1. Choose one or more NON-OVERLAPPING contiguous ranges of older conversation messages that are safe to compress. In a long tool loop, older assistant and tool steps from the current turn are eligible.
+2. Do NOT select the most recent user request, the newest messages, or anything that is still needed verbatim for the active task.
 3. Prefer compressing closed exploration, verbose tool output, and completed work. Keep unresolved constraints, active instructions, and recent context.
 4. Write an exhaustive but lean summary for each range. Preserve file paths, signatures, decisions, constraints, user intent, and key findings. Strip noise and failed dead ends.
 5. Each range must start and end on a message or compressed-block ID shown below, and ranges must not overlap.
@@ -403,8 +403,8 @@ ${topic ? `The main agent requested this compression with the topic: "${topic}".
 ${focus?.trim() ? `Additional focus from the main agent: "${focus.trim()}"` : ""}
 
 Your job:
-1. Choose individual older messages that are safe to compress independently.
-2. Do NOT select the most recent user request or anything still needed verbatim for the active task.
+1. Choose individual older messages that are safe to compress independently. In a long tool loop, older assistant and tool steps from the current turn are eligible.
+2. Do NOT select the most recent user request, the newest messages, or anything still needed verbatim for the active task.
 3. Prefer compressing closed exploration, verbose tool output, and completed work. Keep unresolved constraints, active instructions, and recent context.
 4. Write an exhaustive but lean summary for each selected message. Preserve file paths, signatures, decisions, constraints, user intent, and key findings. Strip noise and failed dead ends.
 5. Do not select a message marked PROTECTED or ALREADY COMPRESSED.
@@ -620,16 +620,48 @@ export function activelyCompressedMessageIds(state: SessionState): Set<string> {
     return ids
 }
 
-export function autoCandidates(ctx: ToolContext, searchContext: SearchContext): WithParts[] {
-    const lastUserIndex = latestUserMessageIndex(searchContext.rawMessages)
-    const end = lastUserIndex === -1 ? searchContext.rawMessages.length - 1 : lastUserIndex - 1
-    if (end < 0) {
-        return []
+/**
+ * Keep the newest messages out of automatic selection. A tool loop can put most
+ * of a turn's context after the latest user message, so stopping at that message
+ * would leave nothing compressible until the next turn. The tail protects the
+ * step that just finished and the tool results it is still using.
+ */
+const AUTO_CANDIDATE_TAIL_MESSAGES = 4
+
+/** Whether an automatic plan could do anything useful for this snapshot. */
+export function hasAutoCompressionCandidate(
+    ctx: ToolContext,
+    searchContext: SearchContext,
+): boolean {
+    if (autoCandidates(ctx, searchContext).length > 0) {
+        return true
     }
+    if (ctx.config.compress.mode !== "range") {
+        return false
+    }
+    const totalSummaryTokens = [...ctx.state.prune.messages.blocksById.values()]
+        .filter((block) => block.active)
+        .reduce((total, block) => total + (block.summaryTokens || countTokens(block.summary)), 0)
+    return totalSummaryTokens >= 2000
+}
+
+export function autoCandidates(ctx: ToolContext, searchContext: SearchContext): WithParts[] {
+    const rawMessages = searchContext.rawMessages
+    const lastUserIndex = latestUserMessageIndex(rawMessages)
+    const currentTurnEnd = rawMessages.length - 1 - AUTO_CANDIDATE_TAIL_MESSAGES
 
     const activelyCompressed = activelyCompressedMessageIds(ctx.state)
     const candidates: WithParts[] = []
-    for (const message of searchContext.rawMessages.slice(0, end + 1)) {
+    for (let index = 0; index < rawMessages.length; index++) {
+        const message = rawMessages[index]
+        if (!message || index === lastUserIndex) {
+            continue
+        }
+        // Older turns are always eligible. In the current turn, keep the newest
+        // messages out so the active tool step and its results stay verbatim.
+        if (index > lastUserIndex && index > currentTurnEnd) {
+            continue
+        }
         if (isIgnoredUserMessage(message)) {
             continue
         }
@@ -680,6 +712,19 @@ function isCandidateBoundary(
         : boundaries.blocks.has(parsed.ref)
 }
 
+function boundaryRawIndex(
+    ctx: ToolContext,
+    searchContext: SearchContext,
+    boundary: NonNullable<ReturnType<typeof parseBoundaryId>>,
+): number | undefined {
+    if (boundary.kind === "message") {
+        const rawId = ctx.state.messageIds.byRef.get(boundary.ref)
+        return rawId ? searchContext.rawIndexById.get(rawId) : undefined
+    }
+    const block = searchContext.summaryByBlockId.get(boundary.blockId)
+    return block ? searchContext.rawIndexById.get(block.anchorMessageId) : undefined
+}
+
 function filterAutoRangeSelections(
     selections: PlannerRangeSelection[],
     ctx: ToolContext,
@@ -690,6 +735,7 @@ function filterAutoRangeSelections(
     const activeIndices = [...activelyCompressedMessageIds(ctx.state)]
         .map((messageId) => searchContext.rawIndexById.get(messageId))
         .filter((index): index is number => index !== undefined)
+    const lastUserIndex = latestUserMessageIndex(searchContext.rawMessages)
     const filtered: CompressRangeEntry[] = []
     for (const selection of selections) {
         const start = parseBoundaryId(selection.startId, ctx.state.idFormat)
@@ -703,8 +749,18 @@ function filterAutoRangeSelections(
             continue
         }
 
-        const startIndex = searchContext.rawIndexById.get(start.ref)
-        const endIndex = searchContext.rawIndexById.get(end.ref)
+        const startIndex = boundaryRawIndex(ctx, searchContext, start)
+        const endIndex = boundaryRawIndex(ctx, searchContext, end)
+        if (
+            startIndex !== undefined &&
+            endIndex !== undefined &&
+            lastUserIndex >= Math.min(startIndex, endIndex) &&
+            lastUserIndex <= Math.max(startIndex, endIndex)
+        ) {
+            // The latest user request is a hole in the candidate list for long
+            // tool loops. Never let a range span it.
+            continue
+        }
         if (
             startIndex !== undefined &&
             endIndex !== undefined &&
