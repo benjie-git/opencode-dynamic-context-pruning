@@ -4,9 +4,11 @@ import {
     autoCandidates,
     compactionInfo,
     dropUnavailableVariant,
+    hasAutoCompressionCandidate,
     parsePlannerMessages,
     parsePlannerModel,
     parsePlannerRanges,
+    planAutoRangeCompression,
     renderMessage,
     renderTranscript,
     resolvePlannerModel,
@@ -203,6 +205,78 @@ test("autoCandidates excludes messages covered by an active compression block", 
     } as never)
 
     assert.deepEqual(candidates, [])
+})
+
+test("consolidation skips blocks that cover the current turn", async () => {
+    const state = stateWithModel()
+    const messages = [
+        userMessage("msg_1", "old"),
+        assistantMessage("msg_2", "old work"),
+        userMessage("msg_3", "latest"),
+        assistantMessage("msg_4", "current work"),
+    ]
+    for (let index = 3; index <= 4; index++) {
+        state.messageIds.byRawId.set(`msg_${index}`, `@${index}@`)
+        state.messageIds.byRef.set(`@${index}@`, `msg_${index}`)
+    }
+    const oldSummary = "Old summary. ".repeat(300)
+    const currentSummary = "Current summary. ".repeat(300)
+    const oldBlock = {
+        blockId: 1,
+        active: true,
+        anchorMessageId: "msg_1",
+        effectiveMessageIds: ["msg_1", "msg_2"],
+        summary: oldSummary,
+        summaryTokens: 3000,
+        createdAt: 1,
+    }
+    const currentBlock = {
+        blockId: 2,
+        active: true,
+        anchorMessageId: "msg_4",
+        effectiveMessageIds: ["msg_4"],
+        summary: currentSummary,
+        summaryTokens: 3000,
+        createdAt: 2,
+    }
+    state.prune.messages.blocksById.set(1, oldBlock as never)
+    state.prune.messages.blocksById.set(2, currentBlock as never)
+    const searchContext = {
+        rawMessages: messages,
+        rawMessagesById: new Map(messages.map((message) => [message.info.id, message])),
+        rawIndexById: new Map(messages.map((message, index) => [message.info.id, index])),
+        summaryByBlockId: new Map([
+            [1, oldBlock],
+            [2, currentBlock],
+        ]),
+    } as never
+
+    let prompt = ""
+    const ctx = {
+        state,
+        config: { compress: { mode: "range" } },
+        planner: async ({ prompt: plannerPrompt }: { prompt: string }) => {
+            prompt = plannerPrompt
+            return JSON.stringify({ summary: "Short consolidated summary." })
+        },
+    } as unknown as ToolContext
+
+    assert.deepEqual(autoCandidates(ctx, searchContext), [])
+    assert.equal(hasAutoCompressionCandidate(ctx, searchContext), true)
+
+    const consolidated = await planAutoRangeCompression(
+        ctx,
+        "ses_planner_consolidation_tail",
+        "Automatic compression",
+        undefined,
+        searchContext,
+    )
+
+    assert.equal(consolidated.length, 1)
+    assert.equal(consolidated[0]?.startId, "@1@")
+    assert.equal(consolidated[0]?.endId, "@2@")
+    assert.match(prompt, /Old summary/)
+    assert.doesNotMatch(prompt, /Current summary/)
 })
 
 test("renderTranscript includes active compressed block summaries", () => {

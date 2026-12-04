@@ -102,6 +102,17 @@ export async function setup(ctx: Plugin.Context) {
                             </text>
                         </Show>
                         <text fg={theme.textMuted}>background: {value().background.status}</text>
+                        <Show
+                            when={
+                                value().background.status === "failed" && value().background.error
+                            }
+                        >
+                            <text fg={theme.warning}>
+                                {value().background.error!.length > 120
+                                    ? `${value().background.error!.slice(0, 117)}...`
+                                    : value().background.error}
+                            </text>
+                        </Show>
                         <text fg={theme.textMuted}>
                             {formatTokenCount(value().savedTokens, true)} saved
                         </text>

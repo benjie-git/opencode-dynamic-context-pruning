@@ -631,6 +631,60 @@ export function activelyCompressedMessageIds(state: SessionState): Set<string> {
  */
 const AUTO_CANDIDATE_TAIL_MESSAGES = 4
 
+/**
+ * Active blocks that can be folded into one consolidated range. The range is
+ * contiguous, so it must end before the latest user request: a block that covers
+ * the current turn's steps would otherwise pull that request into the summary.
+ * Those newer blocks stay active on their own.
+ */
+function consolidatableActiveBlocks(
+    ctx: ToolContext,
+    searchContext: SearchContext,
+): {
+    blocks: CompressionBlock[]
+    totalSummaryTokens: number
+    startIndex: number
+    endIndex: number
+} {
+    const lastUserIndex = latestUserMessageIndex(searchContext.rawMessages)
+    const boundary = lastUserIndex === -1 ? searchContext.rawMessages.length : lastUserIndex
+    const blocks = [...ctx.state.prune.messages.blocksById.values()]
+        .filter((block) => block.active)
+        .sort((left, right) => left.createdAt - right.createdAt || left.blockId - right.blockId)
+
+    const eligible: CompressionBlock[] = []
+    let totalSummaryTokens = 0
+    let startIndex = Number.POSITIVE_INFINITY
+    let endIndex = -1
+    for (const block of blocks) {
+        let blockStart = Number.POSITIVE_INFINITY
+        let blockEnd = -1
+        let coversCurrentTurn = false
+        const messageIds = new Set([block.anchorMessageId, ...block.effectiveMessageIds])
+        for (const messageId of messageIds) {
+            const index = searchContext.rawIndexById.get(messageId)
+            if (index === undefined) {
+                continue
+            }
+            if (index >= boundary) {
+                coversCurrentTurn = true
+                break
+            }
+            blockStart = Math.min(blockStart, index)
+            blockEnd = Math.max(blockEnd, index)
+        }
+        if (coversCurrentTurn || !Number.isFinite(blockStart) || blockEnd < 0) {
+            continue
+        }
+        eligible.push(block)
+        totalSummaryTokens += block.summaryTokens || countTokens(block.summary)
+        startIndex = Math.min(startIndex, blockStart)
+        endIndex = Math.max(endIndex, blockEnd)
+    }
+
+    return { blocks: eligible, totalSummaryTokens, startIndex, endIndex }
+}
+
 /** Whether an automatic plan could do anything useful for this snapshot. */
 export function hasAutoCompressionCandidate(
     ctx: ToolContext,
@@ -642,10 +696,7 @@ export function hasAutoCompressionCandidate(
     if (ctx.config.compress.mode !== "range") {
         return false
     }
-    const totalSummaryTokens = [...ctx.state.prune.messages.blocksById.values()]
-        .filter((block) => block.active)
-        .reduce((total, block) => total + (block.summaryTokens || countTokens(block.summary)), 0)
-    return totalSummaryTokens >= 2000
+    return consolidatableActiveBlocks(ctx, searchContext).totalSummaryTokens >= 2000
 }
 
 export function autoCandidates(ctx: ToolContext, searchContext: SearchContext): WithParts[] {
@@ -816,34 +867,12 @@ async function planAutoConsolidationCompression(
     searchContext: SearchContext,
     focus?: string,
 ): Promise<CompressRangeEntry[]> {
-    const blocks = [...ctx.state.prune.messages.blocksById.values()]
-        .filter((block) => block.active)
-        .sort((left, right) => left.createdAt - right.createdAt || left.blockId - right.blockId)
-    const totalSummaryTokens = blocks.reduce(
-        (total, block) => total + (block.summaryTokens || countTokens(block.summary)),
-        0,
+    const { blocks, totalSummaryTokens, startIndex, endIndex } = consolidatableActiveBlocks(
+        ctx,
+        searchContext,
     )
     if (blocks.length === 0 || totalSummaryTokens < 2000) {
         throw new Error("No eligible older messages were found to compress")
-    }
-
-    const lastUserIndex = latestUserMessageIndex(searchContext.rawMessages)
-    const boundary = lastUserIndex === -1 ? searchContext.rawMessages.length : lastUserIndex
-    let startIndex = Number.POSITIVE_INFINITY
-    let endIndex = -1
-    for (const block of blocks) {
-        for (const messageId of block.effectiveMessageIds) {
-            const index = searchContext.rawIndexById.get(messageId)
-            if (index === undefined) {
-                continue
-            }
-            // Never fold the current user request into consolidated history.
-            if (index >= boundary) {
-                throw new Error("Active compression overlaps the latest user request")
-            }
-            startIndex = Math.min(startIndex, index)
-            endIndex = Math.max(endIndex, index)
-        }
     }
     if (!Number.isFinite(startIndex) || endIndex < 0) {
         throw new Error("Could not identify the consolidated compression range")

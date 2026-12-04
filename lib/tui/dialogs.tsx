@@ -217,6 +217,9 @@ export function PanelDialog(props: {
                         }
                     />
                 ) : null}
+                {props.background?.status === "failed" && props.background.error ? (
+                    <text fg={theme.warning}>{props.background.error}</text>
+                ) : null}
                 {props.background?.startsAt !== undefined ? (
                     <StatusPill
                         theme={theme}
