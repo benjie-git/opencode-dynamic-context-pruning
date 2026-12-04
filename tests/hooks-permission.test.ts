@@ -267,6 +267,42 @@ test("command execute exits after effective permission resolves to deny", async 
     assert.deepEqual(output.parts, [])
 })
 
+test("command execute delegates manual compression to the background callback", async () => {
+    const state = createSessionState()
+    let seenFocus = ""
+    let seenSession = ""
+    const output = { parts: [{ type: "text", text: "old command output" }] as any[] }
+    const handler = createCommandExecuteHandler(
+        {
+            session: {
+                messages: async () => ({ data: [] }),
+            },
+        } as any,
+        state,
+        new Logger(false),
+        buildConfig("allow"),
+        "/tmp",
+        { global: { compress: "allow" }, agents: {} },
+        {
+            onManualCompress: async (command, focus) => {
+                seenFocus = focus
+                seenSession = command.sessionId
+                return true
+            },
+        },
+    )
+
+    await handler(
+        { command: "dcp-compress", sessionID: "session-1", arguments: "release flow" },
+        output,
+    )
+
+    assert.equal(seenFocus, "release flow")
+    assert.equal(seenSession, "session-1")
+    assert.deepEqual(output.parts, [])
+    assert.equal(state.pendingManualTrigger, null)
+})
+
 test("text complete strips hallucinated metadata tags", async () => {
     const output = { text: "alpha <dcp>beta</dcp> omega" }
     const handler = createTextCompleteHandler()

@@ -12,6 +12,7 @@ import {
 } from "../compress/planner"
 import {
     backgroundCompressionEnabled,
+    backgroundCompressionIsManual,
     backgroundCompressionStatus,
     beginForegroundCompression,
     cancelBackgroundCompression,
@@ -50,7 +51,7 @@ import {
     type WithParts,
 } from "../state"
 import { assignMessageRefs } from "../message-ids"
-import { applyPendingManualTrigger } from "../commands/manual"
+import { applyPendingManualTrigger, type ManualCommandContext } from "../commands/manual"
 import {
     buildPriorityMap,
     buildToolIdList,
@@ -405,7 +406,7 @@ export async function setup(ctx: Plugin.Context) {
             return true
         } catch (cause) {
             const message = cause instanceof Error ? cause.message : String(cause)
-            recordBackgroundCompressionFailure(sessionID, plan.mode, message)
+            recordBackgroundCompressionFailure(sessionID, plan.mode, message, plan)
             logger.warn("Discarded background compression plan", {
                 sessionID,
                 error: message,
@@ -425,7 +426,8 @@ export async function setup(ctx: Plugin.Context) {
             return
         }
         const { state, messages } = loaded
-        if (state.compressPermission !== "allow" || state.manualMode) return
+        const manual = backgroundCompressionIsManual(sessionID)
+        if (state.compressPermission !== "allow" || (state.manualMode && !manual)) return
         if (state.isSubAgent && !config.experimental.allowSubAgents) return
         const providerID = state.modelRef?.providerID
         const modelID = state.modelRef?.id
@@ -562,6 +564,52 @@ export async function setup(ctx: Plugin.Context) {
         planner,
     })
 
+    // `/dcp-compress` normally asks the main model to run the compress tool, which
+    // keeps the session blocked for the whole planning pass. On V2 with the planner
+    // enabled, start the same background plan path used by automatic compaction and
+    // return immediately; the plan is applied as soon as it is ready.
+    async function startManualBackgroundCompression(
+        command: ManualCommandContext,
+        focus: string,
+    ): Promise<boolean> {
+        if (!config.compress.planner?.enabled) return false
+        const { state, messages, sessionId } = command
+        if (foregroundCompressionActive(sessionId)) return true
+        assignMessageRefs(state, messages)
+        syncCompressionBlocks(state, logger, messages)
+        const providerID = state.modelRef?.providerID
+        const modelID = state.modelRef?.id
+        const usage = isContextOverLimits(config, state, providerID, modelID, messages)
+        const started = startBackgroundCompression({
+            ctx: compressionContext(state),
+            sessionID: sessionId,
+            messages,
+            searchContext: buildSearchContext(state, messages),
+            modelKey: providerID && modelID ? `${providerID}/${modelID}` : undefined,
+            currentTokens: usage.effectiveTokens,
+            manual: true,
+            topic: "Manual compression",
+            focus,
+            onReady: () => {
+                void serial(sessionId, () => applyReadyBackgroundCompression(sessionId))
+            },
+        })
+        if (started) {
+            logger.info("Manual background compression started", {
+                sessionID: sessionId,
+                focus: focus || undefined,
+            })
+            return true
+        }
+        // An existing plan, or foreground work, is already handling compression.
+        // Either way, do not start a second foreground pass.
+        return (
+            foregroundCompressionActive(sessionId) ||
+            backgroundCompressionStatus(sessionId).status === "running" ||
+            backgroundCompressionStatus(sessionId).status === "ready"
+        )
+    }
+
     if (config.compress.permission !== "deny") {
         const define = (state: SessionState): ToolDefinition =>
             (config.compress.mode === "message"
@@ -655,6 +703,10 @@ export async function setup(ctx: Plugin.Context) {
                                 config,
                                 ctx.location.directory,
                                 { global: { compress: permission }, agents: {} },
+                                {
+                                    onManualCompress: (command, focus) =>
+                                        startManualBackgroundCompression(command, focus),
+                                },
                             )(
                                 {
                                     command: name,

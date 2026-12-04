@@ -371,10 +371,13 @@ function consolidationPrompt(
     state: SessionState,
     transcript: string,
     totalSummaryTokens: number,
+    focus?: string,
 ): string {
     const target = Math.max(1200, Math.floor(totalSummaryTokens * 0.3))
     const blockExample = formatBlockRef(1, state.idFormat)
     return `You are consolidating already-compressed sections of a long conversation for DCP (Dynamic Context Pruning). These sections cover all older messages, but their combined summaries are too large.
+
+${focus?.trim() ? `Additional focus from the main agent: "${focus.trim()}"` : ""}
 
 Write ONE replacement summary that preserves the essential technical content: user intent, constraints, decisions, file paths, signatures, test results, unresolved problems, and concrete code or commands that remain relevant. Remove repetition, dead ends, and low-value narration.
 
@@ -811,6 +814,7 @@ async function planAutoConsolidationCompression(
     ctx: ToolContext,
     sessionID: string,
     searchContext: SearchContext,
+    focus?: string,
 ): Promise<CompressRangeEntry[]> {
     const blocks = [...ctx.state.prune.messages.blocksById.values()]
         .filter((block) => block.active)
@@ -857,7 +861,7 @@ async function planAutoConsolidationCompression(
     const response = await runPlanner(
         ctx,
         sessionID,
-        consolidationPrompt(ctx.state, transcript, totalSummaryTokens),
+        consolidationPrompt(ctx.state, transcript, totalSummaryTokens, focus),
     )
     const summary = parsePlannerSummary(response)
     if (!summary) {
@@ -883,7 +887,7 @@ export async function planAutoRangeCompression(
 ): Promise<CompressRangeEntry[]> {
     const candidates = autoCandidates(ctx, searchContext)
     if (candidates.length === 0) {
-        return planAutoConsolidationCompression(ctx, sessionID, searchContext)
+        return planAutoConsolidationCompression(ctx, sessionID, searchContext, focus)
     }
 
     const transcript = renderTranscript(candidates, ctx.state, {

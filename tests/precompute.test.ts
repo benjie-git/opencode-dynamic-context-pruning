@@ -280,6 +280,60 @@ test("background compression attempts are capped after repeated failures", async
     assert.equal(start(), false)
 })
 
+test("manual background plan bypasses manual mode and forwards focus", async () => {
+    const raw = messages()
+    const state = createSessionState()
+    state.compressPermission = "allow"
+    state.manualMode = "active"
+    assignMessageRefs(state, raw)
+    const config = buildConfig()
+    config.compress.background.enabled = false
+    const start = state.messageIds.byRawId.get("msg-user-1")!
+    const end = state.messageIds.byRawId.get("msg-assistant-1")!
+    let seenPrompt = ""
+    const ctx = {
+        client: {},
+        state,
+        logger: new Logger(false),
+        config,
+        prompts: { reload() {}, getRuntimePrompts: () => ({}) },
+        planner: async ({ prompt }: { prompt: string }) => {
+            seenPrompt = prompt
+            return JSON.stringify([
+                { startId: start, endId: end, summary: "summary of the first turn" },
+            ])
+        },
+    }
+    const manualSession = "ses-manual-background"
+
+    assert.equal(
+        startBackgroundCompression({
+            ctx: ctx as any,
+            sessionID: manualSession,
+            messages: raw,
+            searchContext: buildSearchContext(state, raw),
+            modelKey: "anthropic/claude-test",
+            currentTokens: 130000,
+            manual: true,
+            topic: "Manual compression",
+            focus: "the release flow",
+        }),
+        true,
+    )
+
+    let plan: ReturnType<typeof takeBackgroundCompressionPlan>
+    for (let attempt = 0; attempt < 100; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        plan = takeBackgroundCompressionPlan(manualSession)
+        if (plan) break
+    }
+    assert.ok(plan)
+    assert.equal(plan.manual, true)
+    assert.equal(plan.topic, "Manual compression")
+    assert.equal(plan.focus, "the release flow")
+    assert.match(seenPrompt, /Additional focus from the main agent: "the release flow"/)
+})
+
 test("lead tokens accept numbers and percentages of the resolved max", () => {
     assert.equal(resolveBackgroundLeadTokens(20000, 100000), 20000)
     assert.equal(resolveBackgroundLeadTokens("15%", 100000), 15000)

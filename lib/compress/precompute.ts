@@ -13,6 +13,10 @@ export interface BackgroundCompressionPlan {
     sessionID: string
     mode: CompressionMode
     topic: string
+    /** Explicit user request: bypass automatic background gating. */
+    manual?: boolean
+    /** Optional focus supplied to `/dcp-compress`. */
+    focus?: string
     modelKey?: string
     firstMessageId?: string
     lastMessageId?: string
@@ -33,6 +37,10 @@ export interface StartBackgroundCompressionInput {
     searchContext: SearchContext
     modelKey?: string
     currentTokens: number
+    /** Explicit user request from `/dcp-compress`; ignores automatic thresholds and manual mode. */
+    manual?: boolean
+    topic?: string
+    focus?: string
     /** Called in the background as soon as the plan is ready, so it can be applied while idle. */
     onReady?: () => void
 }
@@ -70,6 +78,7 @@ export function foregroundCompressionActive(sessionID: string): boolean {
 
 export interface BackgroundCompressionSnapshot {
     status: "idle" | "running" | "ready" | "failed"
+    manual?: boolean
     failures?: number
     error?: string
     /** Token count at which background planning starts for this session. */
@@ -85,9 +94,18 @@ export function backgroundCompressionStatus(sessionID: string): BackgroundCompre
     }
     return {
         status: plan.status,
+        ...(plan.manual ? { manual: true } : {}),
         ...(plan.failures > 0 ? { failures: plan.failures } : {}),
         ...(plan.error ? { error: plan.error } : {}),
     }
+}
+
+/**
+ * A manual `/dcp-compress` plan is allowed to apply even when manual mode is on,
+ * because the user explicitly asked for this compression.
+ */
+export function backgroundCompressionIsManual(sessionID: string): boolean {
+    return plans.get(sessionID)?.manual === true
 }
 
 /**
@@ -99,13 +117,16 @@ export function recordBackgroundCompressionFailure(
     sessionID: string,
     mode: CompressionMode,
     error: string,
+    failedPlan?: BackgroundCompressionPlan,
 ): void {
     const existing = plans.get(sessionID)
     const failures = (existing?.failures ?? 0) + 1
     plans.set(sessionID, {
         sessionID,
         mode,
-        topic: existing?.topic ?? TOPIC,
+        topic: existing?.topic ?? failedPlan?.topic ?? TOPIC,
+        manual: existing?.manual ?? failedPlan?.manual,
+        focus: existing?.focus ?? failedPlan?.focus,
         createdAt: Date.now(),
         status: "failed",
         error,
@@ -116,7 +137,14 @@ export function recordBackgroundCompressionFailure(
 
 export function startBackgroundCompression(input: StartBackgroundCompressionInput): boolean {
     const { ctx, sessionID } = input
-    if (!backgroundCompressionEnabled(ctx.config)) {
+    const manual = input.manual === true
+    if (manual) {
+        // An explicit `/dcp-compress` works even if automatic background
+        // compression is turned off; it only needs the planner runtime.
+        if (!(ctx.config.compress.planner?.enabled ?? false)) {
+            return false
+        }
+    } else if (!backgroundCompressionEnabled(ctx.config)) {
         return false
     }
     if (foregroundCompressionActive(sessionID)) {
@@ -128,13 +156,14 @@ export function startBackgroundCompression(input: StartBackgroundCompressionInpu
     if (ctx.state.isSubAgent && !ctx.config.experimental.allowSubAgents) {
         return false
     }
-    if (ctx.state.manualMode) {
+    if (!manual && ctx.state.manualMode) {
         return false
     }
     // The provider count predates the compression just applied, so it would look
     // over budget and immediately trigger a second plan. Wait for the next response
-    // to report the real size before planning again.
-    if (compressionSinceUsage(ctx.state, input.messages)) {
+    // to report the real size before planning again. A manual request is explicit,
+    // so it is allowed to bypass this automatic freshness guard.
+    if (!manual && compressionSinceUsage(ctx.state, input.messages)) {
         return false
     }
 
@@ -143,10 +172,10 @@ export function startBackgroundCompression(input: StartBackgroundCompressionInpu
         return false
     }
     if (existing?.status === "failed" && existing.retryAt !== undefined) {
-        if (Date.now() < existing.retryAt) {
+        if (!manual && Date.now() < existing.retryAt) {
             return false
         }
-        // Cooldown elapsed: allow a fresh series of attempts.
+        // Cooldown elapsed or manual retry: allow a fresh series of attempts.
         existing.failures = 0
         existing.retryAt = undefined
     }
@@ -154,7 +183,9 @@ export function startBackgroundCompression(input: StartBackgroundCompressionInpu
     const plan: BackgroundCompressionPlan = {
         sessionID,
         mode: ctx.config.compress.mode,
-        topic: TOPIC,
+        topic: input.topic ?? TOPIC,
+        manual: manual || undefined,
+        focus: input.focus,
         modelKey: input.modelKey,
         firstMessageId: firstMessageId(input.messages),
         lastMessageId: input.messages.at(-1)?.info.id,
@@ -188,14 +219,14 @@ async function runPlan(
                       planCtx,
                       sessionID,
                       plan.topic,
-                      undefined,
+                      plan.focus,
                       searchContext,
                   )
                 : await planAutoMessageCompression(
                       planCtx,
                       sessionID,
                       plan.topic,
-                      undefined,
+                      plan.focus,
                       searchContext,
                   )
 

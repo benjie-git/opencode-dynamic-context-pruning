@@ -34,6 +34,7 @@ import {
     handleStatsCommand,
     handleSweepCommand,
 } from "./commands"
+import type { ManualCommandContext } from "./commands/manual"
 import { type HostPermissionSnapshot } from "./host-permissions"
 import { compressPermission, syncCompressPermissionState } from "./compress-permission"
 import { checkSession, ensureSessionInitialized, saveSessionState, syncToolCache } from "./state"
@@ -164,6 +165,14 @@ export function createChatMessageTransformHandler(
     }
 }
 
+export interface CommandExecuteOptions {
+    /**
+     * When this returns true, `/dcp-compress` has been handled without asking the
+     * main model to run a foreground compression.
+     */
+    onManualCompress?: (ctx: ManualCommandContext, focus: string) => Promise<boolean>
+}
+
 export function createCommandExecuteHandler(
     client: any,
     state: SessionState,
@@ -171,6 +180,7 @@ export function createCommandExecuteHandler(
     config: PluginConfig,
     workingDirectory: string,
     hostPermissions: HostPermissionSnapshot,
+    options: CommandExecuteOptions = {},
 ) {
     return async (
         input: { command: string; sessionID: string; arguments: string },
@@ -242,6 +252,10 @@ export function createCommandExecuteHandler(
 
             if (subcommand === "compress") {
                 const userFocus = subArgs.join(" ").trim()
+                if (await options.onManualCompress?.(commandCtx, userFocus)) {
+                    output.parts.length = 0
+                    return
+                }
                 const prompt = await handleManualTriggerCommand(commandCtx, "compress", userFocus)
                 if (!prompt) {
                     throw new Error("__DCP_MANUAL_TRIGGER_BLOCKED__")
