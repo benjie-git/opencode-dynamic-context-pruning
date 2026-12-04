@@ -7,6 +7,8 @@ export interface PlannerRuntimeInput {
     prompt: string
     sessionID: string
     state: SessionState
+    /** Raw history for the plan, used to recover the session model after a restart. */
+    messages?: WithParts[]
     signal?: AbortSignal
 }
 

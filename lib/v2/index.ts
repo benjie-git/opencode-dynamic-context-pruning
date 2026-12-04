@@ -535,8 +535,8 @@ export async function setup(ctx: Plugin.Context) {
         }
     })()
 
-    const planner: PlannerRuntime = async ({ prompt, state: plannerState, signal }) => {
-        const resolved = resolvePlannerModel(config, plannerState)
+    const planner: PlannerRuntime = async ({ prompt, state: plannerState, messages, signal }) => {
+        const resolved = resolvePlannerModel(config, plannerState, messages)
         if (!resolved) {
             throw new Error(
                 "DCP compression planner could not resolve a model. Configure compress.planner.model or re-run compression from a model request.",

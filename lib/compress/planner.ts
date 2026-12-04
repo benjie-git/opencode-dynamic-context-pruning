@@ -167,18 +167,19 @@ function findCurrentModel(state: SessionState, messages: WithParts[]): ModelRef 
 
     for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index]
-        if (!message || isIgnoredUserMessage(message) || message.info.role !== "user") {
+        if (!message || isIgnoredUserMessage(message)) {
             continue
         }
 
-        const model = (message.info as any).model
-        const providerID = model?.providerID
-        const id = model?.modelID ?? model?.id
+        const info = message.info as any
+        const model = info.model
+        const providerID = model?.providerID ?? info.providerID
+        const id = model?.modelID ?? model?.id ?? info.modelID
         if (typeof providerID === "string" && typeof id === "string") {
             return {
                 providerID,
                 id,
-                variant: cleanVariant(model?.variant),
+                variant: cleanVariant(model?.variant ?? info.variant),
             }
         }
     }
@@ -588,11 +589,16 @@ export function parsePlannerMessages(text: string): PlannerMessageSelection[] {
     return selections
 }
 
-async function runPlanner(ctx: ToolContext, sessionID: string, prompt: string): Promise<string> {
+async function runPlanner(
+    ctx: ToolContext,
+    sessionID: string,
+    prompt: string,
+    messages?: WithParts[],
+): Promise<string> {
     if (!ctx.planner) {
         throw new Error("Compression planner is not available in this plugin runtime")
     }
-    return ctx.planner({ prompt, sessionID, state: ctx.state })
+    return ctx.planner({ prompt, sessionID, state: ctx.state, messages })
 }
 
 function latestUserMessageIndex(messages: WithParts[]): number {
@@ -891,6 +897,7 @@ async function planAutoConsolidationCompression(
         ctx,
         sessionID,
         consolidationPrompt(ctx.state, transcript, totalSummaryTokens, focus),
+        searchContext.rawMessages,
     )
     const summary = parsePlannerSummary(response)
     if (!summary) {
@@ -924,7 +931,7 @@ export async function planAutoRangeCompression(
         includeCompressedBlocks: true,
     })
     const prompt = rangeSelectionPrompt(ctx.state, transcript, topic, focus)
-    const response = await runPlanner(ctx, sessionID, prompt)
+    const response = await runPlanner(ctx, sessionID, prompt, searchContext.rawMessages)
     const selections = filterAutoRangeSelections(
         parsePlannerRanges(response),
         ctx,
@@ -952,7 +959,7 @@ export async function planAutoMessageCompression(
 
     const transcript = renderTranscript(candidates, ctx.state, { config: ctx.config })
     const prompt = messageSelectionPrompt(ctx.state, transcript, topic, focus)
-    const response = await runPlanner(ctx, sessionID, prompt)
+    const response = await runPlanner(ctx, sessionID, prompt, searchContext.rawMessages)
     const selections = filterAutoMessageSelections(
         parsePlannerMessages(response),
         ctx,
@@ -1014,7 +1021,7 @@ export async function fillRangeSummaries(
     }
 
     const prompt = summaryPrompt(ctx.state, "range", selections.join("\n\n"), topic, focus)
-    const response = await runPlanner(ctx, sessionID, prompt)
+    const response = await runPlanner(ctx, sessionID, prompt, searchContext.rawMessages)
     const summaries = parsePlannerRanges(response)
     const summaryByKey = new Map<string, string>()
     for (const selection of summaries) {
@@ -1071,7 +1078,7 @@ export async function fillMessageSummaries(
     }
 
     const prompt = summaryPrompt(ctx.state, "message", selections.join("\n\n"), topic, focus)
-    const response = await runPlanner(ctx, sessionID, prompt)
+    const response = await runPlanner(ctx, sessionID, prompt, searchContext.rawMessages)
     const summaries = parsePlannerMessages(response)
     const summaryById = new Map<string, string>()
     for (const selection of summaries) {

@@ -80,6 +80,25 @@ test("resolvePlannerModel accepts a level-only model object", () => {
     })
 })
 
+test("resolvePlannerModel falls back to the latest assistant model after a restart", () => {
+    const state = stateWithModel()
+    const messages = [
+        userMessage("msg_1", "hello"),
+        {
+            info: { id: "msg_2", role: "assistant", model: { providerID: "p", id: "m" } },
+            parts: [],
+        } as unknown as WithParts,
+    ]
+    const config = {
+        compress: { planner: { enabled: true, variant: "low" } },
+    } as unknown as PluginConfig
+    assert.deepEqual(resolvePlannerModel(config, state, messages), {
+        providerID: "p",
+        id: "m",
+        variant: "low",
+    })
+})
+
 test("resolvePlannerModel uses configured planner model", () => {
     const state = stateWithModel({ providerID: "p", id: "m", variant: "high" })
     const config = {
