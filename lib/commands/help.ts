@@ -26,7 +26,8 @@ const TUI_COMMANDS: [string, string][] = [
 ]
 
 const TOOL_COMMANDS: Record<string, [string, string]> = {
-    compress: ["/dcp-compress [focus]", "Start a compression plan in the background"],
+    compress: ["/dc [focus]", "Start a compression plan in the background"],
+    compressLong: ["/dcp-compress [focus]", "Long form of /dc"],
     decompress: ["/dcp decompress <n>", "Restore selected compression"],
     recompress: ["/dcp recompress <n>", "Re-apply a user-decompressed compression"],
 }
@@ -35,7 +36,7 @@ function getVisibleCommands(state: SessionState, config: PluginConfig): [string,
     const commands = [...TUI_COMMANDS]
 
     if (compressPermission(state, config) !== "deny") {
-        commands.push(TOOL_COMMANDS.compress)
+        commands.push(TOOL_COMMANDS.compress, TOOL_COMMANDS.compressLong)
     }
 
     return commands
@@ -54,7 +55,7 @@ export function formatHelpMessage(state: SessionState, config: PluginConfig): st
     lines.push("")
     lines.push("  Open the command palette for DCP modal commands.")
     lines.push(
-        "  Use /dcp-compress [focus] to start compression without blocking the session when the planner is enabled.",
+        "  Use /dc [focus] (or /dcp-compress) to start compression without blocking the session when the planner is enabled.",
     )
     lines.push("")
     for (const [cmd, desc] of commands) {

@@ -564,10 +564,10 @@ export async function setup(ctx: Plugin.Context) {
         planner,
     })
 
-    // `/dcp-compress` normally asks the main model to run the compress tool, which
-    // keeps the session blocked for the whole planning pass. On V2 with the planner
-    // enabled, start the same background plan path used by automatic compaction and
-    // return immediately; the plan is applied as soon as it is ready.
+    // `/dc` and `/dcp-compress` normally ask the main model to run the compress
+    // tool, which keeps the session blocked for the whole planning pass. On V2 with
+    // the planner enabled, start the same background plan path used by automatic
+    // compaction and return immediately; the plan is applied as soon as it is ready.
     async function startManualBackgroundCompression(
         command: ManualCommandContext,
         focus: string,
@@ -681,7 +681,7 @@ export async function setup(ctx: Plugin.Context) {
     }
     if (config.commands.enabled)
         await ctx.command.transform((editor) => {
-            for (const name of ["dcp", "dcp-compress"])
+            for (const name of ["dc", "dcp", "dcp-compress"])
                 editor.add({
                     name,
                     description: name === "dcp" ? "DCP commands" : "Trigger DCP manual compression",
@@ -692,6 +692,7 @@ export async function setup(ctx: Plugin.Context) {
                                 state.compressPermission ?? config.compress.permission
                             if (
                                 name === "dcp-compress" ||
+                                name === "dc" ||
                                 invocation.prompt.text.trim().split(/\s+/)[0] === "compress"
                             )
                                 allowed(state)

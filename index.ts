@@ -97,6 +97,10 @@ const server: Plugin = (async (ctx) => {
 
             if (config.commands.enabled && config.compress.permission !== "deny") {
                 opencodeConfig.command ??= {}
+                opencodeConfig.command["dc"] = {
+                    template: "",
+                    description: "Trigger DCP manual compression with: /dc [focus]",
+                }
                 opencodeConfig.command["dcp-compress"] = {
                     template: "",
                     description: "Trigger DCP manual compression with: /dcp-compress [focus]",

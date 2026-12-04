@@ -15,7 +15,7 @@ export interface BackgroundCompressionPlan {
     topic: string
     /** Explicit user request: bypass automatic background gating. */
     manual?: boolean
-    /** Optional focus supplied to `/dcp-compress`. */
+    /** Optional focus supplied to `/dc` or `/dcp-compress`. */
     focus?: string
     modelKey?: string
     firstMessageId?: string
@@ -37,7 +37,7 @@ export interface StartBackgroundCompressionInput {
     searchContext: SearchContext
     modelKey?: string
     currentTokens: number
-    /** Explicit user request from `/dcp-compress`; ignores automatic thresholds and manual mode. */
+    /** Explicit user request from `/dc` or `/dcp-compress`; ignores automatic thresholds and manual mode. */
     manual?: boolean
     topic?: string
     focus?: string
@@ -101,7 +101,7 @@ export function backgroundCompressionStatus(sessionID: string): BackgroundCompre
 }
 
 /**
- * A manual `/dcp-compress` plan is allowed to apply even when manual mode is on,
+ * A manual `/dc` or `/dcp-compress` plan is allowed to apply even when manual mode is on,
  * because the user explicitly asked for this compression.
  */
 export function backgroundCompressionIsManual(sessionID: string): boolean {
@@ -139,7 +139,7 @@ export function startBackgroundCompression(input: StartBackgroundCompressionInpu
     const { ctx, sessionID } = input
     const manual = input.manual === true
     if (manual) {
-        // An explicit `/dcp-compress` works even if automatic background
+        // An explicit `/dc` works even if automatic background
         // compression is turned off; it only needs the planner runtime.
         if (!(ctx.config.compress.planner?.enabled ?? false)) {
             return false

@@ -198,7 +198,7 @@
                 },
                 "background": {
                     "type": "object",
-                    "description": "Precompute a compression plan at generation-step boundaries once the context is within lead of maxContextLimit, then apply it as soon as it is ready. This also covers long tool loops that never reach session.idle. Requires compress.planner.enabled. /dcp-compress starts a plan immediately through the same background path.",
+                    "description": "Precompute a compression plan at generation-step boundaries once the context is within lead of maxContextLimit, then apply it as soon as it is ready. This also covers long tool loops that never reach session.idle. Requires compress.planner.enabled. /dc starts a plan immediately through the same background path (/dcp-compress is the long form).",
                     "additionalProperties": false,
                     "properties": {
                         "enabled": {

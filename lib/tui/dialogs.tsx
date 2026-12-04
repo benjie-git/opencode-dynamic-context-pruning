@@ -186,7 +186,7 @@ export function PanelDialog(props: {
                 {canCompress ? (
                     <PromptRow
                         theme={theme}
-                        command="/dcp-compress [focus]"
+                        command="/dc [focus]"
                         description="Start compression in the background"
                         accent="primary"
                     />

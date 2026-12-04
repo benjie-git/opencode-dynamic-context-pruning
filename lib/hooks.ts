@@ -167,8 +167,8 @@ export function createChatMessageTransformHandler(
 
 export interface CommandExecuteOptions {
     /**
-     * When this returns true, `/dcp-compress` has been handled without asking the
-     * main model to run a foreground compression.
+     * When this returns true, `/dc` or `/dcp-compress` has been handled without
+     * asking the main model to run a foreground compression.
      */
     onManualCompress?: (ctx: ManualCommandContext, focus: string) => Promise<boolean>
 }
@@ -190,7 +190,7 @@ export function createCommandExecuteHandler(
             return
         }
 
-        if (input.command === "dcp" || input.command === "dcp-compress") {
+        if (input.command === "dcp" || input.command === "dcp-compress" || input.command === "dc") {
             const messagesResponse = await client.session.messages({
                 path: { id: input.sessionID },
             })
@@ -213,7 +213,7 @@ export function createCommandExecuteHandler(
             }
 
             const args = (input.arguments || "").trim().split(/\s+/).filter(Boolean)
-            const isCompressCommand = input.command === "dcp-compress"
+            const isCompressCommand = input.command === "dcp-compress" || input.command === "dc"
             const subcommand = isCompressCommand ? "compress" : args[0]?.toLowerCase() || ""
             const subArgs = isCompressCommand ? args : args.slice(1)
 
