@@ -33,6 +33,14 @@ export interface PlannerMessageSelection {
     summary: string
 }
 
+export interface AutoCompressionOptions {
+    /**
+     * Background planning requests are appended to the live session context so
+     * the conversation prefix matches the main session and stays cacheable.
+     */
+    background?: boolean
+}
+
 function cleanVariant(variant: string | undefined): string | undefined {
     const trimmed = variant?.trim()
     return trimmed ? trimmed : undefined
@@ -589,16 +597,155 @@ export function parsePlannerMessages(text: string): PlannerMessageSelection[] {
     return selections
 }
 
+function eligibleBoundaryRefs(
+    ctx: ToolContext,
+    candidates: WithParts[],
+    searchContext: SearchContext,
+): { messages: string[]; blocks: string[] } {
+    const boundaries = candidateBoundaries(ctx, candidates, searchContext)
+    return {
+        messages: [...boundaries.messages],
+        blocks: [...boundaries.blocks],
+    }
+}
+
+function sessionRangeSelectionPrompt(
+    ctx: ToolContext,
+    candidates: WithParts[],
+    searchContext: SearchContext,
+    topic: string,
+    focus?: string,
+): string {
+    const example = plannerOutputFormat(ctx.state.idFormat)
+    const blockExample = formatBlockRef(1, ctx.state.idFormat)
+    const blockPlaceholderExample = blockPlaceholder(1, ctx.state.idFormat)
+    const eligible = eligibleBoundaryRefs(ctx, candidates, searchContext)
+    const eligibleIds = [...eligible.messages, ...eligible.blocks].join(", ") || "none"
+    return `You are the compression planner for DCP (Dynamic Context Pruning). The full conversation up to this point is above in this request, formatted exactly as the main session sees it. Decide which parts of the conversation above should be replaced by summaries, and write those summaries yourself. This planning runs on a fast, low-thinking model; do the work carefully but concisely.
+
+${topic ? `The main agent requested this compression with the topic: "${topic}".` : ""}
+${focus?.trim() ? `Additional focus from the main agent: "${focus.trim()}"` : ""}
+
+Your job:
+1. Choose one or more NON-OVERLAPPING contiguous ranges of older conversation messages that are safe to compress. Every start and end boundary must come from ELIGIBLE BOUNDARIES below. In a long tool loop, older assistant and tool steps from the current turn are eligible.
+2. Do NOT select the most recent user request, the newest messages, or anything that is still needed verbatim for the active task.
+3. Prefer compressing closed exploration, verbose tool output, and completed work. Keep unresolved constraints, active instructions, and recent context.
+4. Write an exhaustive but lean summary for each range. Preserve file paths, signatures, decisions, constraints, user intent, and key findings. Strip noise and failed dead ends.
+5. Each range must start and end on a message or compressed-block ID shown above, and ranges must not overlap.
+6. Do not select a message marked PROTECTED. Messages marked ALREADY COMPRESSED may only be included as part of a broader range.
+7. Compressed block sections are shown as \`### ${blockExample} | compressed block\`. If a selected range includes one, include that block's placeholder exactly once in the summary, for example \`${blockPlaceholderExample}\`. Do not invent block placeholders.
+8. Each summary must be substantially shorter than the conversation text it replaces. Automatic compression is rejected if the new summary is not smaller than the newly removed context; a 10-25% summary is usually appropriate.
+
+ELIGIBLE BOUNDARIES (only these IDs may be used as startId/endId):
+${eligibleIds}
+
+Return ONLY a JSON object with this shape (no prose, no markdown fences):
+{
+  "ranges": [
+    {
+      "startId": "${example.split(",")[0].trim()}",
+      "endId": "${example.split(",")[1]?.trim() ?? example.split(",")[0].trim()}",
+      "topic": "Short 3-5 word label",
+      "summary": "Complete technical summary of the range"
+    }
+  ]
+}
+
+If nothing is safe to compress, return {"ranges": []}.
+`
+}
+
+function sessionConsolidationPrompt(
+    state: SessionState,
+    blocks: CompressionBlock[],
+    totalSummaryTokens: number,
+    focus?: string,
+): string {
+    const target = Math.max(1200, Math.floor(totalSummaryTokens * 0.3))
+    const blockExample = formatBlockRef(1, state.idFormat)
+    const eligibleIds =
+        blocks.map((block) => formatBlockRef(block.blockId, state.idFormat)).join(", ") || "none"
+    return `You are consolidating already-compressed sections of a long conversation for DCP (Dynamic Context Pruning). Those sections appear above as [Compressed conversation section] messages with block IDs, but their combined summaries are too large.
+
+${focus?.trim() ? `Additional focus from the main agent: "${focus.trim()}"` : ""}
+
+Write ONE replacement summary that preserves the essential technical content: user intent, constraints, decisions, file paths, signatures, test results, unresolved problems, and concrete code or commands that remain relevant. Remove repetition, dead ends, and low-value narration.
+
+Rules:
+1. The replacement summary replaces every eligible block below at once. Do not include block placeholders such as \`${blockExample}\`, references to the old summaries, or the \`[Compressed conversation section]\` wrapper.
+2. Keep the result substantially shorter than the combined input. Aim for about ${target} tokens and never approach the current ${totalSummaryTokens} tokens.
+3. Preserve information needed to continue the active work; do not invent facts.
+4. Return only JSON with this shape (no prose, no markdown fences):
+{"summary": "Complete consolidated summary"}
+
+ELIGIBLE COMPRESSED BLOCKS TO CONSOLIDATE:
+${eligibleIds}
+`
+}
+
+function sessionMessageSelectionPrompt(
+    ctx: ToolContext,
+    candidates: WithParts[],
+    searchContext: SearchContext,
+    topic: string,
+    focus?: string,
+): string {
+    const example = plannerOutputFormat(ctx.state.idFormat)
+    const eligible = eligibleBoundaryRefs(ctx, candidates, searchContext)
+    const eligibleIds = eligible.messages.join(", ") || "none"
+    return `You are the compression planner for DCP (Dynamic Context Pruning). The full conversation up to this point is above in this request, formatted exactly as the main session sees it. Decide which individual messages above should be replaced by summaries, and write those summaries yourself. This planning runs on a fast, low-thinking model; do the work carefully but concisely.
+
+${topic ? `The main agent requested this compression with the topic: "${topic}".` : ""}
+${focus?.trim() ? `Additional focus from the main agent: "${focus.trim()}"` : ""}
+
+Your job:
+1. Choose individual older messages that are safe to compress independently. Every messageId must come from ELIGIBLE MESSAGE IDS below. In a long tool loop, older assistant and tool steps from the current turn are eligible.
+2. Do NOT select the most recent user request, the newest messages, or anything still needed verbatim for the active task.
+3. Prefer compressing closed exploration, verbose tool output, and completed work. Keep unresolved constraints, active instructions, and recent context.
+4. Write an exhaustive but lean summary for each selected message. Preserve file paths, signatures, decisions, constraints, user intent, and key findings. Strip noise and failed dead ends.
+5. Do not select a message marked PROTECTED or ALREADY COMPRESSED.
+
+ELIGIBLE MESSAGE IDS (only these IDs may be used as messageId):
+${eligibleIds}
+
+Return ONLY a JSON object with this shape (no prose, no markdown fences):
+{
+  "messages": [
+    {
+      "messageId": "${example.split(",")[0].trim()}",
+      "topic": "Short 3-5 word label",
+      "summary": "Complete technical summary of this one message"
+    }
+  ]
+}
+
+If nothing is safe to compress, return {"messages": []}.
+`
+}
+
 async function runPlanner(
     ctx: ToolContext,
     sessionID: string,
     prompt: string,
     messages?: WithParts[],
+    options?: AutoCompressionOptions,
 ): Promise<string> {
     if (!ctx.planner) {
         throw new Error("Compression planner is not available in this plugin runtime")
     }
-    return ctx.planner({ prompt, sessionID, state: ctx.state, messages })
+    const response = await ctx.planner({
+        prompt,
+        sessionID,
+        state: ctx.state,
+        messages,
+        ...(options?.background ? { useSessionContext: true } : {}),
+    })
+    ctx.logger?.debug("Compression planner response", {
+        sessionID,
+        background: options?.background === true,
+        response: response.length > 4000 ? `${response.slice(0, 4000)}…` : response,
+    })
+    return response
 }
 
 function latestUserMessageIndex(messages: WithParts[]): number {
@@ -872,6 +1019,7 @@ async function planAutoConsolidationCompression(
     sessionID: string,
     searchContext: SearchContext,
     focus?: string,
+    options?: AutoCompressionOptions,
 ): Promise<CompressRangeEntry[]> {
     const { blocks, totalSummaryTokens, startIndex, endIndex } = consolidatableActiveBlocks(
         ctx,
@@ -892,12 +1040,20 @@ async function planAutoConsolidationCompression(
         throw new Error("Could not map the consolidated compression range to message references")
     }
 
-    const transcript = blocks.map((block) => renderCompressedBlock(block, ctx.state)).join("\n\n")
+    const prompt = options?.background
+        ? sessionConsolidationPrompt(ctx.state, blocks, totalSummaryTokens, focus)
+        : consolidationPrompt(
+              ctx.state,
+              blocks.map((block) => renderCompressedBlock(block, ctx.state)).join("\n\n"),
+              totalSummaryTokens,
+              focus,
+          )
     const response = await runPlanner(
         ctx,
         sessionID,
-        consolidationPrompt(ctx.state, transcript, totalSummaryTokens, focus),
+        prompt,
         searchContext.rawMessages,
+        options,
     )
     const summary = parsePlannerSummary(response)
     if (!summary) {
@@ -920,18 +1076,31 @@ export async function planAutoRangeCompression(
     topic: string,
     focus: string | undefined,
     searchContext: SearchContext,
+    options?: AutoCompressionOptions,
 ): Promise<CompressRangeEntry[]> {
     const candidates = autoCandidates(ctx, searchContext)
     if (candidates.length === 0) {
-        return planAutoConsolidationCompression(ctx, sessionID, searchContext, focus)
+        return planAutoConsolidationCompression(ctx, sessionID, searchContext, focus, options)
     }
 
-    const transcript = renderTranscript(candidates, ctx.state, {
-        config: ctx.config,
-        includeCompressedBlocks: true,
-    })
-    const prompt = rangeSelectionPrompt(ctx.state, transcript, topic, focus)
-    const response = await runPlanner(ctx, sessionID, prompt, searchContext.rawMessages)
+    const prompt = options?.background
+        ? sessionRangeSelectionPrompt(ctx, candidates, searchContext, topic, focus)
+        : rangeSelectionPrompt(
+              ctx.state,
+              renderTranscript(candidates, ctx.state, {
+                  config: ctx.config,
+                  includeCompressedBlocks: true,
+              }),
+              topic,
+              focus,
+          )
+    const response = await runPlanner(
+        ctx,
+        sessionID,
+        prompt,
+        searchContext.rawMessages,
+        options,
+    )
     const selections = filterAutoRangeSelections(
         parsePlannerRanges(response),
         ctx,
@@ -951,15 +1120,28 @@ export async function planAutoMessageCompression(
     topic: string,
     focus: string | undefined,
     searchContext: SearchContext,
+    options?: AutoCompressionOptions,
 ): Promise<CompressMessageEntry[]> {
     const candidates = autoCandidates(ctx, searchContext)
     if (candidates.length === 0) {
         throw new Error("No eligible older messages were found to compress")
     }
 
-    const transcript = renderTranscript(candidates, ctx.state, { config: ctx.config })
-    const prompt = messageSelectionPrompt(ctx.state, transcript, topic, focus)
-    const response = await runPlanner(ctx, sessionID, prompt, searchContext.rawMessages)
+    const prompt = options?.background
+        ? sessionMessageSelectionPrompt(ctx, candidates, searchContext, topic, focus)
+        : messageSelectionPrompt(
+              ctx.state,
+              renderTranscript(candidates, ctx.state, { config: ctx.config }),
+              topic,
+              focus,
+          )
+    const response = await runPlanner(
+        ctx,
+        sessionID,
+        prompt,
+        searchContext.rawMessages,
+        options,
+    )
     const selections = filterAutoMessageSelections(
         parsePlannerMessages(response),
         ctx,

@@ -134,11 +134,28 @@ test("background compression plan becomes ready and validates its snapshot", asy
     assert.equal(plan.mode, "range")
     assert.equal(plan.entries?.length, 1)
     assert.equal(isBackgroundCompressionPlanCurrent(plan, raw, "anthropic/claude-test"), true)
-    assert.equal(isBackgroundCompressionPlanCurrent(plan, raw, "openai/other-model"), false)
+    assert.equal(isBackgroundCompressionPlanCurrent(plan, raw, "openai/other-model"), true)
     assert.equal(
         isBackgroundCompressionPlanCurrent(plan, raw.slice(1), "anthropic/claude-test"),
         false,
     )
+
+    // A new leading message does not invalidate a plan whose snapshot messages
+    // are still present. The planned ranges remain anchored to their old IDs.
+    const preceded = [
+        {
+            info: {
+                id: "msg-user-wrapped",
+                role: "user",
+                sessionID,
+                model: { providerID: "anthropic", modelID: "claude-test" },
+                time: { created: 0 },
+            },
+            parts: [{ type: "text", text: "A newly prepended message" }],
+        },
+        ...raw,
+    ] as unknown as WithParts[]
+    assert.equal(isBackgroundCompressionPlanCurrent(plan, preceded, "anthropic/claude-test"), true)
 })
 
 test("onReady fires once when the background plan becomes ready", async () => {
@@ -291,14 +308,22 @@ test("manual background plan bypasses manual mode and forwards focus", async () 
     const start = state.messageIds.byRawId.get("msg-user-1")!
     const end = state.messageIds.byRawId.get("msg-assistant-1")!
     let seenPrompt = ""
+    let seenSessionContext = false
     const ctx = {
         client: {},
         state,
         logger: new Logger(false),
         config,
         prompts: { reload() {}, getRuntimePrompts: () => ({}) },
-        planner: async ({ prompt }: { prompt: string }) => {
+        planner: async ({
+            prompt,
+            useSessionContext,
+        }: {
+            prompt: string
+            useSessionContext?: boolean
+        }) => {
             seenPrompt = prompt
+            seenSessionContext = useSessionContext === true
             return JSON.stringify([
                 { startId: start, endId: end, summary: "summary of the first turn" },
             ])
@@ -331,7 +356,14 @@ test("manual background plan bypasses manual mode and forwards focus", async () 
     assert.equal(plan.manual, true)
     assert.equal(plan.topic, "Manual compression")
     assert.equal(plan.focus, "the release flow")
+    assert.equal(seenSessionContext, true)
     assert.match(seenPrompt, /Additional focus from the main agent: "the release flow"/)
+    assert.match(seenPrompt, /ELIGIBLE BOUNDARIES/)
+    assert.match(seenPrompt, new RegExp(start))
+    // Background planning relies on the session context above the prompt instead of
+    // duplicating a rendered transcript, so the cached prefix matches the main session.
+    assert.doesNotMatch(seenPrompt, /Investigate the release flow/)
+    assert.doesNotMatch(seenPrompt, /CONVERSATION TO ANALYZE/)
 })
 
 test("lead tokens accept numbers and percentages of the resolved max", () => {

@@ -8,6 +8,7 @@ import {
     parsePlannerMessages,
     parsePlannerModel,
     parsePlannerRanges,
+    planAutoMessageCompression,
     planAutoRangeCompression,
     renderMessage,
     renderTranscript,
@@ -224,6 +225,45 @@ test("autoCandidates excludes messages covered by an active compression block", 
     } as never)
 
     assert.deepEqual(candidates, [])
+})
+
+test("background auto planning appends instructions to the session context without a transcript", async () => {
+    const state = stateWithModel()
+    const messages = [userMessage("msg_1", "Old work"), userMessage("msg_2", "Now start")]
+    const searchContext = {
+        rawMessages: messages,
+        rawMessagesById: new Map(messages.map((message) => [message.info.id, message])),
+        rawIndexById: new Map(messages.map((message, index) => [message.info.id, index])),
+        summaryByBlockId: new Map(),
+    } as never
+    let seen: { prompt: string; useSessionContext?: boolean } | undefined
+    const ctx = {
+        state,
+        config: { compress: { mode: "message" } },
+        planner: async (input: { prompt: string; useSessionContext?: boolean }) => {
+            seen = input
+            return JSON.stringify({
+                messages: [{ messageId: "@1@", topic: "Old", summary: "Summary." }],
+            })
+        },
+    } as unknown as ToolContext
+
+    const entries = await planAutoMessageCompression(
+        ctx,
+        "ses_planner_background_prompt",
+        "Cleanup",
+        "keep constraints",
+        searchContext,
+        { background: true },
+    )
+
+    assert.equal(seen?.useSessionContext, true)
+    assert.match(seen!.prompt, /ELIGIBLE MESSAGE IDS/)
+    assert.match(seen!.prompt, /@1@/)
+    assert.match(seen!.prompt, /Additional focus from the main agent: "keep constraints"/)
+    assert.doesNotMatch(seen!.prompt, /Old work/)
+    assert.doesNotMatch(seen!.prompt, /CONVERSATION TO ANALYZE/)
+    assert.equal(entries[0]?.messageId, "@1@")
 })
 
 test("consolidation skips blocks that cover the current turn", async () => {

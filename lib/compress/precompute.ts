@@ -221,6 +221,7 @@ async function runPlan(
                       plan.topic,
                       plan.focus,
                       searchContext,
+                      { background: true },
                   )
                 : await planAutoMessageCompression(
                       planCtx,
@@ -228,6 +229,7 @@ async function runPlan(
                       plan.topic,
                       plan.focus,
                       searchContext,
+                      { background: true },
                   )
 
         // A newer plan may have replaced this one while the planner was running.
@@ -277,21 +279,33 @@ export function discardBackgroundCompressionPlan(sessionID: string): void {
     plans.delete(sessionID)
 }
 
+export function backgroundCompressionPlanInvalidReason(
+    plan: BackgroundCompressionPlan,
+    messages: WithParts[],
+    _modelKey?: string,
+): string | undefined {
+    // A plan may finish after the session has continued or the user changed
+    // models. New messages are appended after the planned boundaries and stay
+    // untouched; the generated summary is still valid for the old range. Only
+    // invalidate the plan when the snapshot it was built from is gone.
+    if (
+        plan.firstMessageId &&
+        !messages.some((message) => message.info.id === plan.firstMessageId)
+    ) {
+        return "first-snapshot-message-missing"
+    }
+    if (plan.lastMessageId && !messages.some((message) => message.info.id === plan.lastMessageId)) {
+        return "last-snapshot-message-missing"
+    }
+    return undefined
+}
+
 export function isBackgroundCompressionPlanCurrent(
     plan: BackgroundCompressionPlan,
     messages: WithParts[],
     modelKey: string | undefined,
 ): boolean {
-    if (plan.modelKey !== modelKey) {
-        return false
-    }
-    if (firstMessageId(messages) !== plan.firstMessageId) {
-        return false
-    }
-    if (plan.lastMessageId && !messages.some((message) => message.info.id === plan.lastMessageId)) {
-        return false
-    }
-    return true
+    return backgroundCompressionPlanInvalidReason(plan, messages, modelKey) === undefined
 }
 
 function firstMessageId(messages: WithParts[]): string | undefined {

@@ -10,6 +10,12 @@ export interface PlannerRuntimeInput {
     /** Raw history for the plan, used to recover the session model after a restart. */
     messages?: WithParts[]
     signal?: AbortSignal
+    /**
+     * Background compaction: append the prompt to the live session context instead
+     * of running a standalone request, so the conversation prefix can hit the
+     * provider's prompt cache.
+     */
+    useSessionContext?: boolean
 }
 
 export type PlannerRuntime = (input: PlannerRuntimeInput) => Promise<string>

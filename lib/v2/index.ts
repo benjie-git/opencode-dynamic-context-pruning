@@ -9,16 +9,17 @@ import {
     dropUnavailableVariant,
     hasAutoCompressionCandidate,
     resolvePlannerModel,
+    type ModelRef,
 } from "../compress/planner"
 import {
     backgroundCompressionEnabled,
     backgroundCompressionIsManual,
+    backgroundCompressionPlanInvalidReason,
     backgroundCompressionStatus,
     beginForegroundCompression,
     cancelBackgroundCompression,
     endForegroundCompression,
     foregroundCompressionActive,
-    isBackgroundCompressionPlanCurrent,
     recordBackgroundCompressionFailure,
     startBackgroundCompression,
     takeBackgroundCompressionPlan,
@@ -238,115 +239,134 @@ export async function setup(ctx: Plugin.Context) {
     await sockets.hook("experimental.ws.receive", (event) => {
         event.frame = cleanResponsesEvent(event.frame)
     })
+    type RequestKind = "context" | "compaction" | "generate"
+    async function transformSessionRequest(kind: RequestKind, event: any): Promise<void> {
+        const { state, entries, session, messages } = await load(event.sessionID, event.agent)
+        if (state.isSubAgent && !config.experimental.allowSubAgents) {
+            delete event.tools?.compress
+            return
+        }
+        if (state.compressPermission === "deny") delete event.tools?.compress
+        state.modelContextLimit = limits.get(`${event.model.providerID}/${event.model.id}`)
+        state.modelRef = {
+            providerID: event.model.providerID,
+            id: event.model.id,
+            variant: event.model.variant,
+        }
+        state.systemPromptTokens = countTokens(
+            event.system.map((part: { text: string }) => part.text).join("\n"),
+        )
+        const view = project(event.messages, entries, {
+            ...session,
+            agent: event.agent,
+            model: event.model,
+        })
+        stripHallucinations(view.messages, state.idFormat)
+        assignMessageRefs(state, view.messages)
+        // Compaction may select only a prefix; block origins can be in the retained tail.
+        syncCompressionBlocks(state, logger, messages)
+        syncToolCache(state, config, logger, view.messages)
+        buildToolIdList(state, view.messages)
+
+        const modelKey = `${event.model.providerID}/${event.model.id}`
+        const beforePrune = isContextOverLimits(
+            config,
+            state,
+            event.model.providerID,
+            event.model.id,
+            messages,
+        )
+        if (
+            kind === "context" &&
+            beforePrune.overMaxLimit &&
+            state.compressPermission === "allow" &&
+            !state.manualMode
+        ) {
+            await applyBackgroundPlan(event.sessionID, state, messages, modelKey)
+        }
+
+        prune(state, logger, config, view.messages, view.summaryBase)
+        await injectExtendedSubAgentResults(
+            client,
+            state,
+            logger,
+            view.messages,
+            config.experimental.allowSubAgents,
+        )
+        const priorities = buildPriorityMap(config, state, view.messages)
+        prompts.reload()
+        const backgroundStatus = backgroundCompressionStatus(event.sessionID).status
+        // A restarted session has no in-memory plan yet (status "idle"), so the
+        // first turn after a restart would otherwise receive the over-max nudge
+        // and plan in the main session. The idle handler starts a plan instead.
+        const canPlanInBackground =
+            backgroundCompressionEnabled(config) &&
+            state.compressPermission === "allow" &&
+            !state.manualMode &&
+            (!state.isSubAgent || config.experimental.allowSubAgents)
+        const suppressNudges =
+            (kind === "context" || kind === "generate") &&
+            (backgroundStatus === "running" ||
+                backgroundStatus === "ready" ||
+                (backgroundStatus === "idle" && canPlanInBackground))
+        injectCompressNudges(
+            state,
+            config,
+            logger,
+            view.messages,
+            prompts.getRuntimePrompts(),
+            priorities,
+            kind === "context",
+            suppressNudges,
+        )
+        injectMessageIds(state, config, view.messages, priorities)
+
+        if (kind !== "generate") {
+            applyPendingManualTrigger(state, view.messages, logger)
+        }
+        event.messages = view.restore()
+        const system = { system: event.system.map((part: { text: string }) => part.text) }
+        await createSystemPromptHandler(
+            state,
+            logger,
+            config,
+            prompts,
+        )(
+            {
+                sessionID: event.sessionID,
+                model: { limit: { context: state.modelContextLimit ?? 0 } },
+            },
+            system,
+        )
+        event.system = system.system.map((text: string, index: number) => ({
+            ...event.system[index],
+            type: "text",
+            text,
+        }))
+        await logger.saveContext(event.sessionID, view.messages)
+    }
+
     for (const kind of ["context", "compaction"] as const)
         await ctx.session.hook(kind, (event) =>
-            serial(event.sessionID, async () => {
-                const { state, entries, session, messages } = await load(
-                    event.sessionID,
-                    event.agent,
-                )
-                if (state.isSubAgent && !config.experimental.allowSubAgents) {
-                    delete event.tools?.compress
-                    return
-                }
-                if (state.compressPermission === "deny") delete event.tools?.compress
-                state.modelContextLimit = limits.get(`${event.model.providerID}/${event.model.id}`)
-                state.modelRef = {
-                    providerID: event.model.providerID,
-                    id: event.model.id,
-                    variant: event.model.variant,
-                }
-                state.systemPromptTokens = countTokens(
-                    event.system.map((part) => part.text).join("\n"),
-                )
-                const view = project(event.messages, entries, {
-                    ...session,
-                    agent: event.agent,
-                    model: event.model,
-                })
-                stripHallucinations(view.messages, state.idFormat)
-                assignMessageRefs(state, view.messages)
-                // Compaction may select only a prefix; block origins can be in the retained tail.
-                syncCompressionBlocks(state, logger, messages)
-                syncToolCache(state, config, logger, view.messages)
-                buildToolIdList(state, view.messages)
-
-                const modelKey = `${event.model.providerID}/${event.model.id}`
-                const beforePrune = isContextOverLimits(
-                    config,
-                    state,
-                    event.model.providerID,
-                    event.model.id,
-                    messages,
-                )
-                if (
-                    kind === "context" &&
-                    beforePrune.overMaxLimit &&
-                    state.compressPermission === "allow" &&
-                    !state.manualMode
-                ) {
-                    await applyBackgroundPlan(event.sessionID, state, messages, modelKey)
-                }
-
-                prune(state, logger, config, view.messages, view.summaryBase)
-                await injectExtendedSubAgentResults(
-                    client,
-                    state,
-                    logger,
-                    view.messages,
-                    config.experimental.allowSubAgents,
-                )
-                const priorities = buildPriorityMap(config, state, view.messages)
-                prompts.reload()
-                const backgroundStatus = backgroundCompressionStatus(event.sessionID).status
-                // A restarted session has no in-memory plan yet (status "idle"), so the
-                // first turn after a restart would otherwise receive the over-max nudge
-                // and plan in the main session. The idle handler starts a plan instead.
-                const canPlanInBackground =
-                    backgroundCompressionEnabled(config) &&
-                    state.compressPermission === "allow" &&
-                    !state.manualMode &&
-                    (!state.isSubAgent || config.experimental.allowSubAgents)
-                const suppressNudges =
-                    kind === "context" &&
-                    (backgroundStatus === "running" ||
-                        backgroundStatus === "ready" ||
-                        (backgroundStatus === "idle" && canPlanInBackground))
-                injectCompressNudges(
-                    state,
-                    config,
-                    logger,
-                    view.messages,
-                    prompts.getRuntimePrompts(),
-                    priorities,
-                    kind === "context",
-                    suppressNudges,
-                )
-                injectMessageIds(state, config, view.messages, priorities)
-
-                applyPendingManualTrigger(state, view.messages, logger)
-                event.messages = view.restore()
-                const system = { system: event.system.map((part) => part.text) }
-                await createSystemPromptHandler(
-                    state,
-                    logger,
-                    config,
-                    prompts,
-                )(
-                    {
-                        sessionID: event.sessionID,
-                        model: { limit: { context: state.modelContextLimit ?? 0 } },
-                    },
-                    system,
-                )
-                event.system = system.system.map((text, index) => ({
-                    ...event.system[index],
-                    type: "text",
-                    text,
-                }))
-                await logger.saveContext(event.sessionID, view.messages)
-            }),
+            serial(event.sessionID, () => transformSessionRequest(kind, event)),
         )
+
+    const pendingPlannerGenerates = new Map<string, ModelRef>()
+    await ctx.session.hook("generate", (event) => {
+        const pending = pendingPlannerGenerates.get(event.sessionID)
+        logger.debug("Transform generate request", {
+            sessionID: event.sessionID,
+            planner: pending !== undefined,
+        })
+        if (pending) {
+            ;(event as { model: unknown }).model = {
+                providerID: pending.providerID,
+                id: pending.id,
+                ...(pending.variant ? { variant: pending.variant } : {}),
+            }
+        }
+        return serial(event.sessionID, () => transformSessionRequest("generate", event))
+    })
 
     async function applyBackgroundPlan(
         sessionID: string,
@@ -357,8 +377,22 @@ export async function setup(ctx: Plugin.Context) {
         if (foregroundCompressionActive(sessionID)) return false
         const plan = takeBackgroundCompressionPlan(sessionID)
         if (!plan) return false
-        if (!isBackgroundCompressionPlanCurrent(plan, messages, modelKey)) {
-            logger.info("Discarded stale background compression plan", { sessionID })
+        const invalidReason = backgroundCompressionPlanInvalidReason(plan, messages, modelKey)
+        if (invalidReason) {
+            logger.info("Discarded stale background compression plan", {
+                sessionID,
+                reason: invalidReason,
+                plannedModelKey: plan.modelKey,
+                modelKey,
+                firstMessageId: plan.firstMessageId,
+                firstMessagePresent: messages.some(
+                    (message) => message.info.id === plan.firstMessageId,
+                ),
+                lastMessageId: plan.lastMessageId,
+                lastMessagePresent: messages.some(
+                    (message) => message.info.id === plan.lastMessageId,
+                ),
+            })
             return false
         }
         try {
@@ -553,7 +587,33 @@ export async function setup(ctx: Plugin.Context) {
         }
     })()
 
-    const planner: PlannerRuntime = async ({ prompt, state: plannerState, messages, signal }) => {
+    function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+        if (!signal) return promise
+        if (signal.aborted) return Promise.reject(new Error("Compression planner aborted"))
+        return new Promise<T>((resolve, reject) => {
+            const onAbort = () => reject(new Error("Compression planner aborted"))
+            signal.addEventListener("abort", onAbort, { once: true })
+            promise.then(
+                (value) => {
+                    signal.removeEventListener("abort", onAbort)
+                    resolve(value)
+                },
+                (error) => {
+                    signal.removeEventListener("abort", onAbort)
+                    reject(error)
+                },
+            )
+        })
+    }
+
+    const planner: PlannerRuntime = async ({
+        prompt,
+        sessionID,
+        state: plannerState,
+        messages,
+        signal,
+        useSessionContext,
+    }) => {
         const resolved = resolvePlannerModel(config, plannerState, messages)
         if (!resolved) {
             throw new Error(
@@ -568,6 +628,23 @@ export async function setup(ctx: Plugin.Context) {
                 modelID: resolved.id,
                 variant: resolved.variant,
             })
+        }
+        if (useSessionContext) {
+            // Background compaction runs against the live session context, then appends
+            // the planner prompt at the end. The conversation prefix stays identical to
+            // the main session so providers can serve it from their prompt cache.
+            const pending: ModelRef = { ...model }
+            pendingPlannerGenerates.set(sessionID, pending)
+            try {
+                const generated = ctx
+                    .session.generate({ sessionID, prompt })
+                    .then(({ text }) => text)
+                return await raceWithAbort(generated, signal)
+            } finally {
+                if (pendingPlannerGenerates.get(sessionID) === pending) {
+                    pendingPlannerGenerates.delete(sessionID)
+                }
+            }
         }
         const { text } = await ctx.generate.text({ prompt, model }, signal ? { signal } : undefined)
         return text
